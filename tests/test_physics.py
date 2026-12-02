@@ -5,7 +5,14 @@ import pytest
 
 from sdc.sim.car import Car, CarProfile
 from sdc.sim.collision import crashed, outline_samples, outline_world
-from sdc.sim.physics import CarState, Controls, rear_slip_angle, step_grip
+from sdc.sim.physics import (
+    CarState,
+    Controls,
+    drift_params,
+    rear_slip_angle,
+    step_drift,
+    step_grip,
+)
 from sdc.sim.track import Track, TrackSpec
 
 DT = 0.005
@@ -158,3 +165,70 @@ def test_crash_uses_the_real_outline(ring, samples):
     # facing the wall: the nose (0.45 m ahead) hits first, not the 0.25 m half width
     state = place([10.6, 10.45], yaw=0.0)
     assert crashed(ring, samples, state).tolist() == [True, False]
+
+
+# --- drift model ---
+
+PD = drift_params(P, blend_speed=1.5)
+
+
+def drift(seconds, steer=0.0, throttle=0.0, handbrake=0.0, state=None, dt=DT):
+    state = state or CarState.zeros(1)
+    controls = Controls(np.full(1, steer), np.full(1, throttle), np.full(1, handbrake))
+    for _ in range(round(seconds / dt)):
+        step_drift(state, controls, PD, dt)
+    return state
+
+
+def test_drift_model_drives_straight_like_the_grip_model():
+    grip, _ = drive(2.0, throttle=1.0)
+    slide = drift(2.0, throttle=1.0)
+    assert slide.vx[0] == pytest.approx(grip.vx[0], rel=0.02)
+    assert slide.x[0] == pytest.approx(grip.x[0], rel=0.02)
+    assert abs(slide.vy[0]) < 1e-9 and abs(slide.yaw[0]) < 1e-9
+
+
+def test_drift_model_is_the_grip_model_at_low_speed():
+    grip, _ = drive(0.3, steer=1.0, throttle=0.3)
+    slow = drift(0.3, steer=1.0, throttle=0.3)
+    assert grip.vx[0] < 0.6 * 1.5  # stayed below the blend
+    for name in ("x", "y", "yaw", "vx", "vy", "yaw_rate"):
+        assert getattr(slow, name)[0] == pytest.approx(getattr(grip, name)[0], abs=1e-9)
+
+
+def test_tyres_slide_in_a_fast_turn_and_the_car_understeers():
+    grip, _ = drive(1.0, steer=1.0, throttle=0.3, state=moving(4.0))
+    slide = drift(1.0, steer=1.0, throttle=0.3, state=moving(4.0))
+    assert math.degrees(abs(rear_slip_angle(slide, P)[0])) > 2
+    assert abs(slide.yaw_rate[0]) < abs(grip.yaw_rate[0])  # the front tyres saturate
+
+
+def test_handbrake_swings_the_rear_out():
+    plain = drift(0.3, steer=1.0, state=moving(5.0))
+    locked = drift(0.3, steer=1.0, handbrake=1.0, state=moving(5.0))
+    slip_plain = math.degrees(abs(rear_slip_angle(plain, P)[0]))
+    slip_locked = math.degrees(abs(rear_slip_angle(locked, P)[0]))
+    assert slip_locked > 15 and slip_locked > 2 * slip_plain
+
+
+def test_drift_model_never_blows_up():
+    for speed in (1.0, 2.0, 4.0, 6.0, 8.0):
+        for steer in (-1.0, -0.5, 0.5, 1.0):
+            for handbrake in (0.0, 1.0):
+                state = drift(5.0, steer, 1.0, handbrake, state=moving(speed))
+                values = [state.vx[0], state.vy[0], state.yaw_rate[0]]
+                assert np.all(np.isfinite(values))
+                assert math.hypot(state.vx[0], state.vy[0]) <= P.max_speed + 0.5
+                assert abs(state.yaw_rate[0]) < 20
+
+
+def test_drift_model_converges_with_smaller_steps():
+    # a slide, then recovery: the 200 Hz answer is close to one with steps 4x smaller
+    def manoeuvre(dt):
+        state = drift(1.0, throttle=1.0, dt=dt)
+        state = drift(0.4, steer=1.0, handbrake=1.0, state=state, dt=dt)
+        return drift(0.6, steer=-0.3, throttle=0.5, state=state, dt=dt)
+
+    coarse, fine = manoeuvre(DT), manoeuvre(DT / 4)
+    assert math.hypot(coarse.x[0] - fine.x[0], coarse.y[0] - fine.y[0]) < 0.1
+    assert abs(coarse.yaw[0] - fine.yaw[0]) < 0.1

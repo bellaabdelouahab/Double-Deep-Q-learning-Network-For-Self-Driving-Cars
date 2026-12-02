@@ -293,3 +293,22 @@ def test_set_rewards_changes_reward_and_context():
     assert np.allclose(env.context[:, -5:], env.weights / np.abs(env.weights).sum())
     out = env.step(np.zeros((2, 3)))
     assert np.allclose(out.reward, rewards.combine(out.terms, env.weights))
+
+
+def test_drift_mode_pays_for_a_slide(car, ring):
+    w = RewardWeights(drift=1.0)
+    env = make(car, ring, cars=1, drift=True, random_start=False, both_directions=False, rewards=w)
+    env.reset()
+    paid = 0.0
+    for k in range(60):
+        action = [[0.0, 1.0, 0.0]] if k < 25 else [[0.6, 0.6, 1.0 if k < 32 else 0.0]]
+        out = env.step(action)
+        paid += out.terms[0, rewards.DRIFT]
+        if out.terminated[0]:
+            break
+    assert paid > 0
+    still = make(car, ring, cars=1, drift=False, random_start=False, both_directions=False)
+    still.reset()
+    for k in range(40):
+        out = still.step([[0.0, 1.0, 0.0]] if k < 25 else [[0.6, 0.6, 1.0]])
+        assert out.terms[0, rewards.DRIFT] == 0

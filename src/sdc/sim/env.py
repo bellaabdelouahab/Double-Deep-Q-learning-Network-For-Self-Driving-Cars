@@ -20,7 +20,15 @@ from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.collision import clearance, outline_samples
 from sdc.sim.lidar import Lidar, LidarSettings
-from sdc.sim.physics import CarState, Controls, grip_params, rear_slip_angle, step_grip
+from sdc.sim.physics import (
+    CarState,
+    Controls,
+    drift_params,
+    grip_params,
+    rear_slip_angle,
+    step_drift,
+    step_grip,
+)
 from sdc.sim.rewards import DriftSettings, RewardWeights
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
@@ -111,6 +119,7 @@ class BatchedEnv:
         self.car = car
         self.params = car.params()
         self.grip = grip_params(self.params)
+        self.drift = drift_params(self.params, s.blend_speed)
         self.tracks = tracks
         self.rng = np.random.default_rng(seed)
         self.n = s.cars
@@ -168,7 +177,10 @@ class BatchedEnv:
 
         crash = np.zeros(n, dtype=bool)
         for _ in range(s.substeps):
-            step_grip(self.state, controls, self.grip, self.dt)
+            if s.drift:
+                step_drift(self.state, controls, self.drift, self.dt)
+            else:
+                step_grip(self.state, controls, self.grip, self.dt)
             hit = clearance(self.track, self.samples, self.state) <= 0
             if hit.any():
                 # stop the crashed cars where they hit instead of letting them drive on
