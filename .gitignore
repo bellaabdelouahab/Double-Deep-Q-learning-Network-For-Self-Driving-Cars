@@ -1,6 +1,29 @@
-# pycache
-__pycache__
-./__pycache__
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
 
-# virtual environment
+# Environments and secrets
 .venv/
+.env
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data: runs, models and episode libraries live outside git (docs/DESIGN.md section 14)
+data/
+runs/
+*.h5
+*.keras
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
