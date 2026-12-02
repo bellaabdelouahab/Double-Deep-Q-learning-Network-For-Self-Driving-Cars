@@ -1,5 +1,4 @@
 import numpy as np
-import os
 import time
 import tkinter as tk
 import tkinter.filedialog as Fd
@@ -203,10 +202,11 @@ windows.on_mouse_press = on_mouse_press
 
 @windows.event
 def on_close():
-    if Episodes_counter > 50:
+    # Save only if the remote agent is connected; otherwise save_model would have nothing to talk to.
+    if Episodes_counter > 50 and ddqn_agent.ws_connection is not None:
         ddqn_agent.save_model()
         print("Model saved")
-    return True
+    # Returning nothing lets pyglet's default handler close the window and end the app.
 
 @windows.event
 def on_mouse_motion(x, y, dx, dy):
@@ -390,9 +390,9 @@ def step(dt, action, bytf=False):
 def run_agent(dt):
     """Run the DDQN agent to make decisions based on the game state."""
     global learnning_started, Episodes_counter, done, observation, score, counter, reward, gtime, first_game, show_real_car, list_of_actions, render_actions
+    if learnning_started and ddqn_agent.ws_connection is None:
+        return  # wait for the remote (Colab/Kaggle) agent to connect
     if learnning_started and Episodes_counter < N_EPISODES and done and not show_real_car:
-        if Episodes_counter == 200:
-            os.system("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
         if not first_game:
             eps_history.append(ddqn_agent.get_epsilon())
             ddqn_scores.append(score)
@@ -420,6 +420,8 @@ def run_agent(dt):
 def run_an_episode(dt):
     """Run a single episode of the game."""
     global learnning_started, done, observation, counter, score, gtime, first_game, list_of_actions
+    if learnning_started and ddqn_agent.ws_connection is None:
+        return  # wait for the remote (Colab/Kaggle) agent to connect
     if learnning_started and not done and not show_real_car:
         if not show_real_car:
             Car.sprite.opacity = 1000

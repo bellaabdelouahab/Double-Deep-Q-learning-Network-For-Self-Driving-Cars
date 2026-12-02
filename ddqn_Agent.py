@@ -187,7 +187,8 @@ class WS_DDQN:
             await self.server.wait_closed()
             print("WebSocket server stopped")
 
-    async def _handle_connection(self, websocket, path):
+    async def _handle_connection(self, websocket, path=None):
+        # `path` was removed from the handler signature in newer websockets versions.
         self.ws_connection = websocket
         print("Colab client connected")
         try:
@@ -216,11 +217,10 @@ class WS_DDQN:
                 return None
 
     def _run_command(self, command, **kwargs):
+        # Returns None when no client is connected. The old retry loop re-read the same
+        # finished future forever and froze the window.
         future = asyncio.run_coroutine_threadsafe(self._send_command(command, **kwargs), self.loop)
-        result = future.result()
-        while result is None:
-            result = future.result()
-        return result
+        return future.result()
 
 
     # DDQN-related commands (now synchronous)
