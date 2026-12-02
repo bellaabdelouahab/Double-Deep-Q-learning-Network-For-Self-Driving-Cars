@@ -50,14 +50,16 @@ def test_toggle_cycle_and_slider():
     c = Cycle("Speed", ["1x", "4x", "max"], on_change=seen.append)
     for _ in range(3):
         c.press(0, 0)
-    assert seen[-3:] == [1, 2, 0] and c.caption() == "Speed: 1x"
+    assert seen[-3:] == [1, 2, 0] and c.caption().startswith("Speed: 1x")
 
     s = Slider("crash", 0.0, 20.0, 10.0, seen.append, step=0.5)
-    s.place(0, 0, 200, ROW, 1.0)  # the bar is the right half, x 100..200
+    s.place(0, 0, 200, ROW, 1.0)
+    bar = s.bar()
+    assert bar.x >= 100 and bar.x + bar.w <= 200  # the right half, knob room at both ends
     before = len(seen)
-    s.press(150, 5)  # the middle of the bar is the value it already has: no change reported
+    s.press(bar.x + bar.w / 2, 5)  # the middle is the value it already has: nothing reported
     assert s.value == 10.0 and len(seen) == before
-    s.drag(175, 5)
+    s.drag(bar.x + bar.w * 0.75, 5)
     assert s.value == 15.0 and seen[-1] == 15.0
     s.drag(-50, 5)  # dragging past the end clamps
     assert s.value == 0.0

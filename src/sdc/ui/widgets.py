@@ -11,12 +11,19 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-PAD, GAP, ROW, FONT = 8, 6, 24, 10  # points
-TEXT = (225, 226, 230, 255)
-DIM = (150, 153, 160, 255)
-PANEL = (26, 28, 33, 235)
-FACE = (56, 60, 68, 255)
-ACCENT = (70, 135, 220, 255)
+PAD, GAP, ROW, FONT, RADIUS = 8, 6, 24, 10, 5  # points
+Color = tuple[int, int, int, int]
+TEXT: Color = (225, 226, 230, 255)
+DIM: Color = (150, 153, 160, 255)
+PANEL: Color = (24, 26, 31, 242)
+EDGE: Color = (62, 66, 76, 255)  # thin outline around panels
+FACE: Color = (52, 56, 64, 255)
+HOVER: Color = (68, 73, 84, 255)
+PRESS: Color = (40, 43, 50, 255)
+ACCENT: Color = (70, 135, 220, 255)
+ACCENT_HOVER: Color = (95, 155, 235, 255)
+WARN: Color = (240, 140, 110, 255)
+CLEAR: Color = (0, 0, 0, 0)
 
 
 @dataclass
@@ -30,9 +37,9 @@ class Rect:
         return self.x <= x < self.x + self.w and self.y <= y < self.y + self.h
 
 
-def text_width(text: str, ui: float) -> float:
+def text_width(text: str, ui: float, size: float = FONT) -> float:
     # an estimate, good enough for layout and it needs no font loaded
-    return len(text) * FONT * 0.62 * ui
+    return len(text) * size * 0.62 * ui
 
 
 class Widget:
@@ -44,6 +51,8 @@ class Widget:
         self.batch: Any = None
         self.group: Any = None
         self.shapes: list[Any] = []
+        self.hovered = False
+        self.pressed = False
 
     def children(self) -> Sequence[Widget]:
         return ()
@@ -75,6 +84,19 @@ class Widget:
 
     def drag(self, x: float, y: float) -> None: ...
 
+    def set_state(self, hovered: bool | None = None, pressed: bool | None = None) -> None:
+        """Hover and pressed look; the menu sets these from mouse events."""
+        if hovered is not None:
+            self.hovered = hovered
+        if pressed is not None:
+            self.pressed = pressed
+        self.refresh()
+
+    def face_color(self, base: Color = FACE) -> Color:
+        if self.pressed:
+            return PRESS
+        return HOVER if self.hovered else base
+
     # --- drawing ---
 
     def build(self, batch: Any, group: Any) -> None:
@@ -102,31 +124,53 @@ class Widget:
     def built(self) -> bool:
         return bool(self.shapes)
 
-    def _rect(self, color: tuple[int, int, int, int], order: int = 0) -> Any:
-        from pyglet import graphics, shapes
+    def _group(self, order: int) -> Any:
+        from pyglet import graphics
 
-        shape = shapes.Rectangle(
-            0, 0, 1, 1, color=color, batch=self.batch, group=graphics.Group(order, self.group)
-        )
+        return graphics.Group(order, self.group)
+
+    def _rect(self, color: Color, order: int = 0, radius: float = 0.0) -> Any:
+        from pyglet import shapes
+
+        if radius > 0:
+            shape: Any = shapes.RoundedRectangle(
+                0, 0, 4 * radius, 4 * radius, radius, color=color, batch=self.batch,
+                group=self._group(order),
+            )  # fmt: skip
+        else:
+            shape = shapes.Rectangle(
+                0, 0, 1, 1, color=color, batch=self.batch, group=self._group(order)
+            )
+        self.shapes.append(shape)
+        return shape
+
+    def _circle(self, color: Color, order: int = 0) -> Any:
+        from pyglet import shapes
+
+        shape = shapes.Circle(0, 0, 1, color=color, batch=self.batch, group=self._group(order))
         self.shapes.append(shape)
         return shape
 
     def _label(
-        self, color: tuple[int, int, int, int] = TEXT, bold: bool = False, multiline: bool = False
+        self,
+        color: Color = TEXT,
+        bold: bool = False,
+        multiline: bool = False,
+        size: float = FONT,
     ) -> Any:
-        from pyglet import graphics, text
+        from pyglet import text
 
         label = text.Label(
             "",
             multiline=multiline,
             width=10_000 if multiline else None,
-            font_size=FONT * self.ui,
+            font_size=size * self.ui,
             dpi=96,  # sizes are ours to scale, not the platform's
             weight="bold" if bold else "normal",
             color=color,
             anchor_y="center",
             batch=self.batch,
-            group=graphics.Group(2, self.group),
+            group=self._group(3),
         )
         self.shapes.append(label)
         return label
@@ -138,9 +182,9 @@ def _fit(shape: Any, r: Rect, inset: float = 0.0) -> None:
 
 
 class Label(Widget):
-    def __init__(self, text: str, color: tuple[int, int, int, int] = TEXT, bold: bool = False):
+    def __init__(self, text: str, color: Color = TEXT, bold: bool = False, size: float = FONT):
         super().__init__()
-        self._text, self.color, self.bold = text, color, bold
+        self._text, self._color, self.bold, self.size = text, color, bold, size
 
     @property
     def text(self) -> str:
@@ -153,25 +197,58 @@ class Label(Widget):
             if self.built:
                 self.shapes[0].text = value
 
+    @property
+    def color(self) -> Color:
+        return self._color
+
+    @color.setter
+    def color(self, value: Color) -> None:
+        self._color = value
+        if self.built:
+            self.shapes[0].color = value
+
     def measure(self, ui: float) -> tuple[float, float]:
         lines = self._text.split("\n")
-        return max(text_width(line, ui) for line in lines), ROW * ui * len(
-            lines
-        ) * 0.8 + 0.2 * ROW * ui
+        width = max(text_width(line, ui, self.size) for line in lines)
+        return width, ROW * ui * (0.8 * len(lines) + 0.2) * self.size / FONT
 
     def make(self) -> None:
-        label = self._label(self.color, self.bold, multiline="\n" in self._text)
+        label = self._label(self._color, self.bold, "\n" in self._text, self.size)
         label.text = self._text
 
     def refresh(self) -> None:
         if self.built:
             label, r = self.shapes[0], self.rect
-            label.font_size = FONT * self.ui
+            label.font_size = self.size * self.ui
             if label.multiline:
                 label.anchor_y, label.y = "top", r.y + r.h - 0.1 * ROW * self.ui
             else:
                 label.y = r.y + r.h / 2
             label.x = r.x
+
+
+class Heading(Widget):
+    """A small section title with a rule running to the right edge."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text = text.upper()
+
+    def measure(self, ui: float) -> tuple[float, float]:
+        return text_width(self.text, ui, FONT * 0.8) + 4 * PAD * ui, ROW * ui * 0.8
+
+    def make(self) -> None:
+        self._label(DIM, bold=True, size=FONT * 0.8)
+        self._rect(EDGE)
+
+    def refresh(self) -> None:
+        if self.built:
+            label, rule = self.shapes
+            r, ui = self.rect, self.ui
+            label.text, label.font_size = self.text, FONT * 0.8 * ui
+            label.position = (r.x, r.y + r.h * 0.45, 0)
+            start = r.x + text_width(self.text, ui, FONT * 0.8) + PAD * ui
+            _fit(rule, Rect(start, r.y + r.h * 0.45, max(r.x + r.w - start, 0), max(ui, 1)))
 
 
 class Button(Widget):
@@ -180,10 +257,10 @@ class Button(Widget):
     def __init__(self, text: str, on_click: Callable[[], None] | None = None) -> None:
         super().__init__()
         self.text, self.on_click = text, on_click
-        self.active = False  # drawn highlighted, e.g. the open tab
+        self.active = False  # drawn highlighted, e.g. a primary action
 
     def measure(self, ui: float) -> tuple[float, float]:
-        return text_width(self.text, ui) + 2 * PAD * ui, ROW * ui
+        return text_width(self.text, ui) + 3 * PAD * ui, ROW * ui
 
     def press(self, x: float, y: float) -> None:
         if self.on_click is not None:
@@ -193,19 +270,48 @@ class Button(Widget):
     def caption(self) -> str:
         return self.text
 
+    def base_color(self) -> Color:
+        if self.active:
+            return ACCENT_HOVER if self.hovered and not self.pressed else ACCENT
+        return self.face_color()
+
     def make(self) -> None:
-        self._rect(FACE)
+        self._rect(self.base_color(), radius=RADIUS * self.ui)
         self._label()
 
     def refresh(self) -> None:
         if self.built:
-            face, label = self.shapes
+            face, label = self.shapes[:2]
             _fit(face, self.rect)
-            face.color = ACCENT if self.active else FACE
+            face.color = self.base_color()
             label.text = self.caption()
             label.font_size = FONT * self.ui
             label.anchor_x = "center"
             label.position = (self.rect.x + self.rect.w / 2, self.rect.y + self.rect.h / 2, 0)
+
+
+class FlatButton(Button):
+    """A button with no face until the mouse is over it, e.g. a panel's close button."""
+
+    def base_color(self) -> Color:
+        return self.face_color(CLEAR)
+
+
+class TabButton(FlatButton):
+    """A tab in the bottom menu: dim text, and an accent bar over the open one."""
+
+    def make(self) -> None:
+        super().make()
+        self._rect(ACCENT, order=1, radius=0)
+
+    def refresh(self) -> None:
+        super().refresh()
+        if self.built:
+            _, label, bar = self.shapes
+            label.color = TEXT if self.active or self.hovered else DIM
+            r, thick = self.rect, 3 * self.ui
+            _fit(bar, Rect(r.x + PAD * self.ui, r.y + r.h - thick, r.w - 2 * PAD * self.ui, thick))
+            bar.visible = self.active
 
 
 class Cycle(Button):
@@ -223,10 +329,10 @@ class Cycle(Button):
 
     def measure(self, ui: float) -> tuple[float, float]:
         longest = max(self.options, key=len)
-        return text_width(f"{self.text}: {longest}", ui) + 2 * PAD * ui, ROW * ui
+        return text_width(f"{self.text}: {longest}  >", ui) + 3 * PAD * ui, ROW * ui
 
     def caption(self) -> str:
-        return f"{self.text}: {self.options[self.index]}"
+        return f"{self.text}: {self.options[self.index]}  >"
 
     def press(self, x: float, y: float) -> None:
         self.index = (self.index + 1) % len(self.options)
@@ -254,19 +360,22 @@ class Toggle(Widget):
         self.refresh()
 
     def make(self) -> None:
-        self._rect(FACE)
-        self._rect(ACCENT, order=1)
+        size = 0.7 * ROW * self.ui
+        self._rect(FACE, radius=size * 0.25)
+        self._rect(ACCENT, order=1, radius=size * 0.18)
         self._label()
 
     def refresh(self) -> None:
         if self.built:
             box, tick, label = self.shapes
-            r, size = self.rect, 0.65 * ROW * self.ui
+            r, size = self.rect, 0.7 * ROW * self.ui
             square = Rect(r.x, r.y + (r.h - size) / 2, size, size)
             _fit(box, square)
-            _fit(tick, square, inset=size * 0.22)
+            box.color = self.face_color()
+            _fit(tick, square, inset=size * 0.2)
             tick.visible = self.value
             label.text, label.font_size = self.text, FONT * self.ui
+            label.color = TEXT if self.value or self.hovered else DIM
             label.position = (r.x + size + PAD * self.ui, r.y + r.h / 2, 0)
 
 
@@ -293,8 +402,9 @@ class Slider(Widget):
         return 2 * text_width(f"{self.text} {self.fmt.format(self.hi)}", ui), ROW * ui
 
     def bar(self) -> Rect:
-        r = self.rect
-        return Rect(r.x + r.w * 0.5, r.y, r.w * 0.5, r.h)
+        r, knob = self.rect, 0.3 * ROW * self.ui
+        # the knob's centre can reach both ends without poking out of the widget
+        return Rect(r.x + r.w * 0.5 + knob, r.y, r.w * 0.5 - 2 * knob, r.h)
 
     def press(self, x: float, y: float) -> None:
         self.drag(x, y)
@@ -314,16 +424,21 @@ class Slider(Widget):
     def make(self) -> None:
         self._rect(FACE)
         self._rect(ACCENT, order=1)
+        self._circle(TEXT, order=2)
         self._label()
 
     def refresh(self) -> None:
         if self.built:
-            track, fill, label = self.shapes
-            bar, thick = self.bar(), 0.3 * ROW * self.ui
+            track, fill, knob, label = self.shapes
+            bar, thick = self.bar(), 0.18 * ROW * self.ui
             line = Rect(bar.x, bar.y + (bar.h - thick) / 2, bar.w, thick)
             _fit(track, line)
             t = (self.value - self.lo) / ((self.hi - self.lo) or 1)
             _fit(fill, Rect(line.x, line.y, line.w * t, line.h))
+            grow = 1.2 if self.hovered or self.pressed else 1.0
+            knob.radius = 0.28 * ROW * self.ui * grow
+            knob.position = (line.x + line.w * t, line.y + line.h / 2)
+            knob.color = TEXT if self.hovered or self.pressed else (200, 202, 208, 255)
             label.text = f"{self.text}  {self.fmt.format(self.value)}"
             label.font_size = FONT * self.ui
             label.position = (self.rect.x, self.rect.y + self.rect.h / 2, 0)
@@ -355,11 +470,12 @@ class Column(Widget):
 
 
 class Row(Widget):
-    """Children side by side, sharing the width in proportion to their preferred widths."""
+    """Children side by side. With `stretch`, they share the width in proportion to their
+    preferred widths; without, each keeps its preferred width, packed from the left."""
 
-    def __init__(self, *children: Widget, gap: float = GAP) -> None:
+    def __init__(self, *children: Widget, gap: float = GAP, stretch: bool = True) -> None:
         super().__init__()
-        self.items, self.gap = list(children), gap
+        self.items, self.gap, self.stretch = list(children), gap, stretch
 
     def children(self) -> Sequence[Widget]:
         return self.items
@@ -374,31 +490,40 @@ class Row(Widget):
         widths = [c.measure(ui)[0] for c in self.items]
         free = w - self.gap * ui * max(len(widths) - 1, 0)
         total = sum(widths) or 1
+        scale = free / total if self.stretch else 1.0
         for child, cw in zip(self.items, widths, strict=True):
-            share = free * cw / total
-            child.place(x, y, share, h, ui)
-            x += share + self.gap * ui
+            child.place(x, y, cw * scale, h, ui)
+            x += cw * scale + self.gap * ui
 
 
 class Panel(Widget):
-    """A titled box around one child."""
+    """A titled, rounded box around one child, with a close button when given `on_close`."""
 
-    def __init__(self, title: str, body: Widget) -> None:
+    def __init__(
+        self, title: str, body: Widget, on_close: Callable[[], None] | None = None
+    ) -> None:
         super().__init__()
-        self.title, self.body = Label(title, DIM, bold=True), body
+        self.title, self.body = Label(title, TEXT, bold=True, size=FONT * 1.1), body
+        self.close = FlatButton("x", on_close) if on_close is not None else None
 
     def children(self) -> Sequence[Widget]:
-        return (self.title, self.body)
+        return (self.title, self.body) + ((self.close,) if self.close is not None else ())
 
     def measure(self, ui: float) -> tuple[float, float]:
         tw, th = self.title.measure(ui)
         bw, bh = self.body.measure(ui)
-        return max(tw, bw) + 2 * PAD * ui, th + bh + (2 * PAD + GAP) * ui
+        return max(tw + ROW * ui, bw) + 3 * PAD * ui, th + bh + (3 * PAD + GAP) * ui
 
     def place(self, x: float, y: float, w: float, h: float, ui: float) -> None:
         super().place(x, y, w, h, ui)
-        pad, th = PAD * ui, self.title.measure(ui)[1]
-        self.title.place(x + pad, y + h - pad - th, w - 2 * pad, th, ui)
+        pad, th = 1.5 * PAD * ui, self.title.measure(ui)[1]
+        top = y + h - pad - th
+        self.title.place(x + pad, top, w - 2 * pad - ROW * ui, th, ui)
+        if self.close is not None:
+            size = ROW * ui
+            self.close.place(
+                x + w - pad - size + PAD * ui / 2, top + (th - size) / 2, size, size, ui
+            )
         self.body.place(x + pad, y + pad, w - 2 * pad, h - th - 2 * pad - GAP * ui, ui)
 
     def hit(self, x: float, y: float) -> Widget | None:
@@ -407,19 +532,24 @@ class Panel(Widget):
         return found if found is not None else (self if self.rect.contains(x, y) else None)
 
     def make(self) -> None:
-        self._rect(PANEL)
+        radius = RADIUS * 1.6 * self.ui
+        # backgrounds go below every widget (orders are shared across the whole UI batch)
+        self._rect(EDGE, order=-2, radius=radius + self.ui)
+        self._rect(PANEL, order=-1, radius=radius)
 
     def refresh(self) -> None:
         if self.built:
-            _fit(self.shapes[0], self.rect)
+            edge, face = self.shapes
+            _fit(edge, self.rect)
+            _fit(face, self.rect, inset=max(self.ui, 1))
 
 
 class Box(Widget):
     """A plain background behind one child, with padding."""
 
-    def __init__(self, body: Widget, color: tuple[int, int, int, int] = PANEL) -> None:
+    def __init__(self, body: Widget, color: Color = PANEL, radius: float = 0.0) -> None:
         super().__init__()
-        self.body, self.color = body, color
+        self.body, self.color, self.radius = body, color, radius
 
     def children(self) -> Sequence[Widget]:
         return (self.body,)
@@ -438,7 +568,7 @@ class Box(Widget):
         return found if found is not None else (self if self.rect.contains(x, y) else None)
 
     def make(self) -> None:
-        self._rect(self.color)
+        self._rect(self.color, order=-1, radius=self.radius * self.ui)
 
     def refresh(self) -> None:
         if self.built:

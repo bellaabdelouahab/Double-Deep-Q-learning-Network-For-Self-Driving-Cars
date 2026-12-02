@@ -403,8 +403,8 @@ Through the Stable-Baselines3 vector adapter, SB3's DQN and SAC train on the sam
 
 - **Evaluation:** "best model" is chosen by evaluation score, not by lucky training episodes, as the paper does.
 - **Many tracks from the start:** random start points, both directions, tracks drawn from the generated pool and the hand-drawn tracks, so the agent learns to drive instead of memorising one track. Evaluation includes tracks never used in training.
-- **Demonstrations:** drives recorded in Drive mode go into the replay buffer through `add()` before training starts.
-- **Checkpoints and resume:** model weights, optimiser state, ε (DDQN), step counters, settings, random-number state, and **the replay buffer**. The buffer is saved compressed, can be hundreds of MB, and can be switched off. Without it, a resumed run briefly performs worse while the buffer refills.
+- **Demonstrations:** drives recorded in Drive mode (Drive > Record) are saved to the `demos` folder. A run lists them by name in `TrainSettings.demos`, and they go into the replay buffer before training starts, as single steps with the keys snapped to the nearest discrete action. They do not count toward the run's transition budget or its exploration schedule.
+- **Checkpoints and resume:** written beside the previous checkpoint and swapped in when complete, so a crash while saving never leaves a broken one. They hold model weights, optimiser state, ε (DDQN), step counters, settings, random-number state, and **the replay buffer**. The buffer is saved compressed, can be hundreds of MB, and can be switched off. Without it, a resumed run briefly performs worse while the buffer refills.
 - **Reproducibility:** every run has a seed.
 - **Metrics:** written as CSV and TensorBoard logs as well as shown in the app.
 

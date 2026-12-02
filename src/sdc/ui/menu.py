@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from sdc.ui.widgets import GAP, PAD, Box, Button, Panel, Row, Widget
+from sdc.ui.widgets import DIM, FONT, GAP, PAD, Box, Label, Panel, Row, TabButton, Widget
 
 KEY_1, KEY_ESCAPE = 0x31, 0xFF1B  # pyglet.window.key._1 and ESCAPE
 PANEL_MIN_WIDTH = 280  # points
+HINT = "1-5 panels    Esc close    P pause    F fit    C follow"
 
 
 @dataclass
@@ -29,13 +30,16 @@ class BottomMenu:
     def __init__(self, tabs: list[Tab]) -> None:
         self.tabs = tabs
         self.buttons = [
-            Button(f"{i + 1} {t.name}", partial(self.toggle, i)) for i, t in enumerate(tabs)
+            TabButton(f"{i + 1}  {t.name}", partial(self.toggle, i)) for i, t in enumerate(tabs)
         ]
-        self.bar = Box(Row(*self.buttons))
-        self.panels = [Panel(t.name, t.body) for t in tabs]
+        self.bar = Box(Row(*self.buttons, gap=2, stretch=False))
+        self.hint = Label(HINT, DIM, size=FONT * 0.9)
+        self.panels = [Panel(t.name, t.body, on_close=self.close) for t in tabs]
         self.open: int | None = None
         self.pressed: Widget | None = None
+        self.hovered: Widget | None = None
         self.size, self.ui = (0.0, 0.0), 1.0
+        self.hint_visible = True
         self.batch: Any = None
         self.group: Any = None
 
@@ -65,6 +69,10 @@ class BottomMenu:
         self.size, self.ui = (width, height), ui
         bar_h = self.bar.measure(ui)[1]
         self.bar.place(0, 0, width, bar_h, ui)
+        hint_w, hint_h = self.hint.measure(ui)
+        tabs_end = self.buttons[-1].rect.x + self.buttons[-1].rect.w
+        self.hint.place(width - hint_w - PAD * ui, (bar_h - hint_h) / 2, hint_w, hint_h, ui)
+        self.hint_visible = width - hint_w - PAD * ui > tabs_end + PAD * ui
         panel = self.panel
         if panel is None:
             return
@@ -78,6 +86,9 @@ class BottomMenu:
     def build(self, batch: Any, group: Any) -> None:
         self.batch, self.group = batch, group
         self.bar.build(batch, group)
+        self.hint.build(batch, group)
+        if not self.hint_visible:
+            self.hint.delete()  # the window is too narrow: tabs first
         if self.panel is not None:
             self.panel.build(batch, group)
 
@@ -96,12 +107,33 @@ class BottomMenu:
             return True
         return False
 
+    def widget_at(self, x: float, y: float) -> Widget | None:
+        for area in (self.bar, self.panel):
+            if area is not None and area.rect.contains(x, y):
+                found = area.hit(x, y)
+                return found if found is not None and found.interactive else None
+        return None
+
+    def on_mouse_motion(self, x: float, y: float, *_: Any) -> bool:
+        found = self.widget_at(x, y)
+        if found is not self.hovered:
+            if self.hovered is not None:
+                self.hovered.set_state(hovered=False)
+            if found is not None:
+                found.set_state(hovered=True)
+            self.hovered = found
+        return False  # motion is everyone's: the camera may want it too
+
+    def on_mouse_leave(self, *_: Any) -> bool:
+        return self.on_mouse_motion(-1.0, -1.0)
+
     def on_mouse_press(self, x: float, y: float, button: int, modifiers: int) -> bool:
         panel = self.panel
         for area in (self.bar, panel):
             if area is not None and area.rect.contains(x, y):
                 self.pressed = area.hit(x, y)
                 if self.pressed is not None:
+                    self.pressed.set_state(pressed=True)
                     self.pressed.press(x, y)
                 return True
         if panel is not None:  # a click outside closes the panel, and that's all it does
@@ -114,4 +146,6 @@ class BottomMenu:
             self.pressed.drag(x, y)
 
     def on_mouse_release(self, *_: Any) -> None:
+        if self.pressed is not None:
+            self.pressed.set_state(pressed=False)
         self.pressed = None

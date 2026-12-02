@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,8 +30,36 @@ from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackGenSettings, TrackPool
+from sdc.training.demos import load_demos
 
 log = logging.getLogger(__name__)
+
+Report = Callable[[str, dict[str, Any]], None]
+
+
+class Throttle:
+    """Holds a loop of fixed simulated steps to `speed` times real time (0 = don't wait)."""
+
+    BEHIND = 0.5  # seconds; further behind than this we start counting again, no catch-up burst
+
+    def __init__(self, step_seconds: float) -> None:
+        self.step = step_seconds
+        self.speed = 0.0
+        self.start, self.simulated = 0.0, 0.0
+
+    def wait(self, speed: float, sleep: Callable[[float], None] = time.sleep) -> None:
+        now = time.perf_counter()
+        if speed <= 0:
+            self.speed = 0.0
+            return
+        if speed != self.speed:
+            self.speed, self.start, self.simulated = speed, now, 0.0
+        self.simulated += self.step
+        ahead = self.start + self.simulated / speed - now
+        if ahead > 0:
+            sleep(ahead)
+        elif ahead < -self.BEHIND:
+            self.start, self.simulated = now, 0.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +76,7 @@ class TrainSettings(Settings):
     checkpoint_every: int = 100_000
     log_every: int = 10_000
     keep_replay: bool = True  # include the replay buffer in checkpoints
+    demos: tuple[str, ...] = ()  # recorded drives (see training/demos.py) put in replay first
     env: EnvSettings = field(default_factory=EnvSettings)
     agent: DDQNSettings = field(default_factory=DDQNSettings)
     tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
@@ -123,18 +153,38 @@ class Trainer:
         weights = s.env.rewards.vector()
         self.weights = lambda n: np.tile(weights, (n, 1))  # fixed weights for now (stage 1)
         self.best = -np.inf
+        self.episodes = 0
+        self.report: Report = lambda kind, data: None
         self.next_eval = s.eval_every
         self.next_checkpoint = s.checkpoint_every
         self.next_log = s.log_every
+        if not (folder / "checkpoint").exists() and (folder / "checkpoint.old").exists():
+            (folder / "checkpoint.old").rename(folder / "checkpoint")  # crashed mid-swap
         if (folder / "checkpoint" / "trainer.json").exists():
-            self._resume()
+            self._resume()  # the demos are in the saved replay already, or were dropped with it
+        elif s.demos:
+            demos = load_demos(s.demos, self.env.obs_size, self.env.context_size)
+            self.agent.add_demos(demos)
+            log.info("added %d demonstration steps", len(demos.action))
 
     @property
     def transitions(self) -> int:
         return self.agent.transitions
 
-    def run(self, stop: Callable[[], bool] = lambda: False) -> None:
+    def run(
+        self,
+        stop: Callable[[], bool] = lambda: False,
+        report: Report | None = None,
+        pace: Callable[[], float] | None = None,
+    ) -> None:
+        """Train until `transitions` or `stop()`.
+
+        `report(kind, data)` gets "start", "track" (when the env moves to another track),
+        "frame" (where the cars are), "log", "eval" and "done". `pace()` returns how many times
+        real time to run at, 0 for flat out; the UI uses both to watch training live.
+        """
         s = self.settings
+        self.report = report or (lambda kind, data: None)
         obs = self.env.reset()
         context = self.env.context
         update_debt = 0.0
@@ -142,10 +192,23 @@ class Trainer:
         recent: dict[str, list[float]] = {"return": [], "laps": [], "crash": []}
         stats = {"loss": float("nan"), "q": float("nan")}
         started, started_at = time.perf_counter(), self.transitions
+        lidar = self.env.lidar
+        self.report("start", {"angles": lidar.angles, "mount": lidar.mount, "goal": s.transitions})
+        shown_track: Track | None = None
+        throttle = Throttle(self.env.agent_dt)
+        last_frame = 0.0
 
         while self.transitions < s.transitions and not stop():
             action = self.agent.act(obs, context)
             out = self.env.step(DISCRETE_ACTIONS[action])
+            speed = pace() if pace is not None else 0.0
+            if self.env.track is not shown_track:
+                shown_track = self.env.track
+                self.report("track", {"spec": shown_track.spec})
+            if report is not None and (speed > 0 or time.perf_counter() - last_frame > 0.1):
+                self.report("frame", self._frame())
+                last_frame = time.perf_counter()
+            throttle.wait(speed)
             done = out.terminated | out.truncated
             next_obs = np.where(done[:, None], out.final_obs, out.obs)
             self.agent.add(
@@ -156,6 +219,7 @@ class Trainer:
             obs = out.obs
 
             episode_return += out.reward
+            self.episodes += int(done.sum())
             for i in np.flatnonzero(done):
                 recent["return"].append(episode_return[i])
                 recent["laps"].append(out.episode_progress[i] / self.env.track.length)
@@ -175,10 +239,12 @@ class Trainer:
                     "updates": self.agent.updates,
                     "epsilon": round(self.agent.epsilon, 4),
                     "per_second": round((self.transitions - started_at) / elapsed),
+                    "episodes": self.episodes,
                     **{k: round(float(np.mean(v)), 4) if v else "" for k, v in recent.items()},
                     **{k: round(v, 4) for k, v in stats.items()},
                 }
                 self._write("train.csv", row)
+                self.report("log", row)
                 log.info(" ".join(f"{k}={v}" for k, v in row.items()))
                 recent = {k: [] for k in recent}
                 self.next_log += s.log_every
@@ -194,34 +260,66 @@ class Trainer:
                 self.next_checkpoint += s.checkpoint_every
 
         self.checkpoint()
+        self.report("done", {"transitions": self.transitions})
+
+    def _frame(self) -> dict[str, Any]:
+        st, env = self.env.state, self.env
+        return {
+            "x": st.x.copy(),
+            "y": st.y.copy(),
+            "yaw": st.yaw.copy(),
+            "vx": st.vx.copy(),
+            "scan": env.scan.astype(np.float32),
+            "laps": env.travelled / env.track.length,
+            "transitions": self.transitions,
+            "episodes": self.episodes,
+            "epsilon": self.agent.epsilon,
+        }
 
     def _evaluate(self) -> EvalResult:
         s = self.settings
         result = evaluate(self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed)
-        self._write("eval.csv", {"transitions": self.transitions, **result.as_row()})
+        row = {"transitions": self.transitions, **result.as_row()}
+        self._write("eval.csv", row)
         log.info("eval at %d: %s", self.transitions, result.as_row())
         if result.laps > self.best:
             self.best = result.laps
             self.agent.save_policy(self.folder / "best.keras")
+        self.report("eval", {**row, "best": self.best})
         return result
 
     def checkpoint(self) -> None:
-        folder = self.folder / "checkpoint"
+        """Save everything needed to resume. Written beside the old checkpoint and swapped in
+        at the end, so a crash halfway (out of memory, window closed) never leaves a broken one.
+        """
+        final, new, old = (
+            self.folder / n for n in ("checkpoint", "checkpoint.new", "checkpoint.old")
+        )
+        shutil.rmtree(new, ignore_errors=True)
+        folder = new
         self.agent.save_state(folder, replay=self.settings.keep_replay)
         state: dict[str, Any] = {
             "best": self.best,
+            "episodes": self.episodes,
             "next_eval": self.next_eval,
             "next_checkpoint": self.next_checkpoint,
             "next_log": self.next_log,
             "env_rng": self.env.rng.bit_generator.state,
         }
         (folder / "trainer.json").write_text(json.dumps(state))
+        # Windows can't rename over a folder, so: current -> old, new -> current, drop old
+        if final.exists():
+            shutil.rmtree(old, ignore_errors=True)
+            final.rename(old)
+        new.rename(final)
+        shutil.rmtree(old, ignore_errors=True)
 
     def _resume(self) -> None:
         folder = self.folder / "checkpoint"
         self.agent.load_state(folder)
         state = json.loads((folder / "trainer.json").read_text())
         self.best = state["best"]
+        self.episodes = state.get("episodes", 0)  # runs saved before this was kept
         self.next_eval = state["next_eval"]
         self.next_checkpoint = state["next_checkpoint"]
         self.next_log = state["next_log"]
