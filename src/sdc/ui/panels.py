@@ -138,7 +138,12 @@ def train_tab(v: Viewer) -> Tab:
     def update() -> None:
         sync(follow, v.camera.following)
         sync(paused, v.paused)
-        caption = "Start training" if v.training is None else "Stop training"
+        if v.training is None:
+            caption = "Start training"
+        elif v.training.stop_asked:
+            caption = "Saving...  click to stop now"
+        else:
+            caption = "Stop training"
         if start.text != caption:
             start.text = caption
             start.refresh()

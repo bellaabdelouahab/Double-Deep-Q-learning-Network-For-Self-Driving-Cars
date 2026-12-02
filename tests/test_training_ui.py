@@ -102,3 +102,25 @@ def test_a_failed_checkpoint_leaves_the_last_good_one(tmp_path, monkeypatch):
     # killed between the two renames: only checkpoint.old is left
     (folder / "checkpoint").rename(folder / "checkpoint.old")
     assert Trainer(folder).transitions == saved
+
+
+def test_stop_interrupts_an_evaluation(tmp_path):
+    trainer = Trainer(tmp_path / "run", tiny_run(transitions=10**6))
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return len(calls) > 3  # turns true a few steps into the evaluation
+
+    assert trainer._evaluate(stop) is None
+    assert not (tmp_path / "run" / "eval.csv").exists()
+
+
+def test_kill_stops_a_run_at_once(tmp_path):
+    training = LocalTraining(tmp_path / "run", tiny_run(transitions=10**6), speed=0)
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline and not any(k == "frame" for k, _ in training.poll()):
+        time.sleep(0.1)
+    start = time.monotonic()
+    training.kill()
+    assert not training.alive and time.monotonic() - start < 10

@@ -203,3 +203,24 @@ def test_trainer_refuses_different_settings_for_an_existing_run(tmp_path):
     Trainer(tmp_path / "run", tiny_run())
     with pytest.raises(SettingsError, match="different settings"):
         Trainer(tmp_path / "run", tiny_run(seed=5))
+
+
+def test_replay_saves_oldest_first_after_wrapping(tmp_path):
+
+    replay = Replay(4, obs_size=1, context_size=1)
+    for k in range(6):  # wraps: holds 2, 3, 4, 5 with 4 and 5 at the front
+        replay.add(
+            Transitions(
+                np.full((1, 1), k),
+                np.zeros((1, 1)),
+                np.array([k]),
+                np.zeros((1, 5)),
+                np.zeros((1, 1)),
+                np.zeros(1),
+            ),
+            np.ones(1),
+        )
+    replay.save(tmp_path / "r.npz")
+    small = Replay(3, obs_size=1, context_size=1)
+    small.load(tmp_path / "r.npz")
+    assert list(small.action[:3]) == [3, 4, 5]  # the newest kept, in order
