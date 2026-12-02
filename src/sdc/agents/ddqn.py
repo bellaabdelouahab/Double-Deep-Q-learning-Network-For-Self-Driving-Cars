@@ -27,22 +27,36 @@ import numpy as np
 import tensorflow as tf
 
 from sdc.agents.base import Transitions, WeightSampler, relabel
-from sdc.settings import Settings, SettingsError
+from sdc.settings import Migrations, Settings, SettingsError
 from sdc.sim import rewards
+
+
+def _keep_old_learning(values: dict[str, Any]) -> dict[str, Any]:
+    # schema 2 made reward scaling and averaging the default; older runs learned without them
+    return {"reward_scale": 1.0, "average_decay": 0.0, **values}
 
 
 @dataclass(frozen=True)
 class DDQNSettings(Settings):
-    SCHEMA: ClassVar[int] = 1
+    SCHEMA: ClassVar[int] = 2
+    MIGRATIONS: ClassVar[Migrations] = {1: _keep_old_learning}
 
     gamma: float = 0.995
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4  # 3e-4 collapsed one seed of two in the stability runs
     batch_size: int = 256
     replay_size: int = 1_000_000
     learning_starts: int = 10_000  # transitions before the first update
     replay_ratio: float = 0.25  # gradient updates per transition
     target_update: int = 2_000  # gradient updates between hard copies to the target net
     n_step: int = 1
+    # rewards are divided by the total weight, so a step of good driving is worth ~0.015 and
+    # the values of the 30 actions differ by far less than the network's noise; scaling them
+    # up for learning keeps the greedy action from flipping with every update
+    reward_scale: float = 10.0  # x30 was no better (docs/HANDOFF.md)
+    # acting, evaluation and saved policies use an exponential moving average of the online
+    # weights when > 0 (per update; 0.999 ~ the last 1,000 updates). The target net still copies
+    # the online one, so this smooths the policy's churn without slowing learning.
+    average_decay: float = 0.999
     epsilon_start: float = 1.0
     epsilon_end: float = 0.01
     epsilon_transitions: int = 60_000  # linear decay; slower decays learned much later in tests
@@ -57,6 +71,10 @@ class DDQNSettings(Settings):
             raise SettingsError("replay must hold at least one batch")
         if self.n_step < 1:
             raise SettingsError("n_step must be at least 1")
+        if self.reward_scale <= 0:
+            raise SettingsError("reward_scale must be positive")
+        if not 0 <= self.average_decay < 1:
+            raise SettingsError("average_decay must be in [0, 1)")
         if self.replay_ratio <= 0 or self.target_update < 1:
             raise SettingsError("replay_ratio and target_update must be positive")
         if not 0 <= self.epsilon_end <= self.epsilon_start <= 1:
@@ -172,6 +190,11 @@ class DDQN:
         self.online = q_network(inputs, actions, s.hidden)
         self.target = q_network(inputs, actions, s.hidden)
         self.target.set_weights(self.online.get_weights())
+        # the net that acts: the online one, or its moving average
+        self.policy = self.online
+        if s.average_decay > 0:
+            self.policy = q_network(inputs, actions, s.hidden)
+            self.policy.set_weights(self.online.get_weights())
         self.optimizer = keras.optimizers.Adam(s.learning_rate, global_clipnorm=s.grad_clip)
         self.optimizer.build(self.online.trainable_variables)
         self.loss = keras.losses.Huber()
@@ -181,8 +204,8 @@ class DDQN:
         self.updates = 0
 
         spec = tf.TensorSpec([None, inputs], tf.float32)
-        self._q = tf.function(self.online, input_signature=[spec])
-        self._train = tf.function(self._train_step)
+        self._q = tf.function(self.policy, input_signature=[spec])
+        self._train = tf.function(self._train_steps, reduce_retracing=True)
 
     @property
     def epsilon(self) -> float:
@@ -213,17 +236,49 @@ class DDQN:
     def ready(self) -> bool:
         return self.replay.size >= max(self.settings.learning_starts, self.settings.batch_size)
 
-    def update(self, weights: WeightSampler) -> dict[str, float]:
+    def update(self, weights: WeightSampler, steps: int = 1) -> dict[str, float]:
+        """`steps` gradient steps, run in one graph call: calling TensorFlow once per step cost
+        more than the steps themselves. Mean loss and Q over the steps."""
         s = self.settings
-        b = self.replay.sample(self.rng, s.batch_size)
-        reward, context = relabel(b["context"], b["terms"], weights(s.batch_size))
-        x = np.hstack([b["obs"], context])
-        x_next = np.hstack([b["next_obs"], context])
-        loss, q = self._train(x, b["action"], reward, x_next, b["terminated"], b["discount"])
-        self.updates += 1
-        if self.updates % s.target_update == 0:
-            self.target.set_weights(self.online.get_weights())
-        return {"loss": float(loss), "q": float(q)}
+        total, loss_sum, q_sum = steps, 0.0, 0.0
+        while steps > 0:
+            # stop at the next target copy, so it happens between the same steps as before
+            k = min(steps, s.target_update - self.updates % s.target_update)
+            n = k * s.batch_size
+            b = self.replay.sample(self.rng, n)
+            reward, context = relabel(b["context"], b["terms"], weights(n))
+            reward = reward * np.float32(s.reward_scale)
+            x = np.hstack([b["obs"], context])
+            x_next = np.hstack([b["next_obs"], context])
+            batches = [
+                a.reshape(k, s.batch_size, *a.shape[1:])
+                for a in (x, b["action"], reward, x_next, b["terminated"], b["discount"])
+            ]
+            loss, q = self._train(*batches)
+            loss_sum += float(loss) * k
+            q_sum += float(q) * k
+            self.updates += k
+            steps -= k
+            if self.updates % s.target_update == 0:
+                self.target.set_weights(self.online.get_weights())
+        return {"loss": loss_sum / total, "q": q_sum / total}
+
+    def _train_steps(
+        self,
+        x: tf.Tensor,
+        action: tf.Tensor,
+        reward: tf.Tensor,
+        x_next: tf.Tensor,
+        done: tf.Tensor,
+        discount: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        loss_sum, q_sum = tf.constant(0.0), tf.constant(0.0)
+        for i in tf.range(tf.shape(x)[0]):
+            loss, q = self._train_step(x[i], action[i], reward[i], x_next[i], done[i], discount[i])
+            loss_sum += loss
+            q_sum += q
+        steps = tf.cast(tf.shape(x)[0], tf.float32)
+        return loss_sum / steps, q_sum / steps
 
     def _train_step(
         self,
@@ -243,6 +298,10 @@ class DDQN:
             loss = self.loss(y, q)
         variables = self.online.trainable_variables
         self.optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables, strict=True))
+        if self.policy is not self.online:
+            d = self.settings.average_decay
+            for avg, w in zip(self.policy.weights, self.online.weights, strict=True):
+                avg.assign(d * avg + (1.0 - d) * w)
         return loss, tf.reduce_mean(q)
 
     # --- saving ---
@@ -252,6 +311,8 @@ class DDQN:
         folder.mkdir(parents=True, exist_ok=True)
         self.online.save_weights(folder / "online.weights.h5")
         self.target.save_weights(folder / "target.weights.h5")
+        if self.policy is not self.online:
+            self.policy.save_weights(folder / "average.weights.h5")
         np.savez(folder / "optimizer.npz", *[v.numpy() for v in self.optimizer.variables])
         counters = {
             "transitions": self.transitions,
@@ -266,6 +327,9 @@ class DDQN:
     def load_state(self, folder: Path) -> None:
         self.online.load_weights(folder / "online.weights.h5")
         self.target.load_weights(folder / "target.weights.h5")
+        if self.policy is not self.online:
+            average = folder / "average.weights.h5"
+            self.policy.load_weights(average if average.exists() else folder / "online.weights.h5")
         with np.load(folder / "optimizer.npz") as data:
             for v, key in zip(self.optimizer.variables, data.files, strict=True):
                 v.assign(data[key])
@@ -276,8 +340,10 @@ class DDQN:
             self.replay.load(folder / "replay.npz")
 
     def save_policy(self, path: Path) -> None:
-        self.online.save(path)
+        self.policy.save(path)
 
     def load_policy(self, path: Path) -> None:
-        self.online.set_weights(keras.models.load_model(path, safe_mode=True).get_weights())
-        self.target.set_weights(self.online.get_weights())
+        weights = keras.models.load_model(path, safe_mode=True).get_weights()
+        self.online.set_weights(weights)
+        self.target.set_weights(weights)
+        self.policy.set_weights(weights)

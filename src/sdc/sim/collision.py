@@ -36,7 +36,7 @@ def clearance(track: Track, samples: Array, state: CarState) -> Array:
     Exact near walls; far from them it's a lower bound, which is all a crash check needs.
     """
     ox, oy = track.origin
-    radius = float(np.linalg.norm(samples, axis=1).max())
+    radius = float(np.max(np.linalg.norm(samples, axis=1)))
     return min_distance(
         track.sdf, ox, oy, track.resolution, samples, state.x, state.y, state.yaw, radius
     )
