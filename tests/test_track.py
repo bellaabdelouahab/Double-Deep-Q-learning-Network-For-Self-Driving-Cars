@@ -209,3 +209,26 @@ def test_pool_builds_and_samples():
     assert pool.tracks[0].spec.id == "gen-3-0"
     picks = {pool.sample(np.random.default_rng(i)).spec.id for i in range(20)}
     assert picks <= {"gen-3-0", "gen-3-1", "ring"}
+
+
+def test_compiled_lookup_matches_distance():
+    from sdc.sim.field import sdf_at
+
+    track = Track(generate(np.random.default_rng(5)))
+    rng = np.random.default_rng(0)
+    lo, hi = track.origin - 0.5, track.origin + np.array(track.sdf.shape[::-1]) * 0.05 + 0.5
+    pts = rng.uniform(lo, hi, (500, 2))
+    ox, oy = track.origin
+    compiled = [sdf_at(track.sdf, ox, oy, track.resolution, x, y) for x, y in pts]
+    assert compiled == pytest.approx(track.distance(pts))
+
+
+def test_project_many_matches_project():
+    track = Track(generate(np.random.default_rng(5)))
+    rng = np.random.default_rng(1)
+    pts = track.centerline[rng.integers(len(track.centerline), size=40)]
+    pts = pts + rng.normal(0, 0.3, pts.shape)
+    seg, s, lateral = track.project_many(pts[:, 0].copy(), pts[:, 1].copy(), np.full(40, -1))
+    for i, p in enumerate(pts):
+        ref = track.project(p)
+        assert (seg[i], s[i], lateral[i]) == pytest.approx((ref.segment, ref.s, ref.lateral))

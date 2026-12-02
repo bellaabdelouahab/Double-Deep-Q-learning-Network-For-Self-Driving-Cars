@@ -6,9 +6,11 @@ angle is always zero. The drift (dynamic) model comes later and shares these typ
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields
 
 import numpy as np
+from numba import njit
 
 from sdc.geometry import Array
 from sdc.sim.car import CarParams
@@ -37,6 +39,9 @@ class CarState:
     def copy(self) -> CarState:
         return CarState(*(getattr(self, f.name).copy() for f in fields(self)))
 
+    def subset(self, mask: np.ndarray) -> CarState:
+        return CarState(*(getattr(self, f.name)[mask] for f in fields(self)))
+
     def reset(self, mask: np.ndarray, x: Array, y: Array, yaw: Array) -> None:
         """Put the masked cars at new poses, standing still."""
         self.x[mask], self.y[mask], self.yaw[mask] = x, y, yaw
@@ -55,58 +60,119 @@ class Controls:
         return cls(np.zeros(n), np.zeros(n), np.zeros(n))
 
 
-def step_steering(state: CarState, controls: Controls, p: CarParams, dt: float) -> None:
-    target = np.clip(controls.steer, -1, 1) * p.max_steer
-    max_change = p.max_steer_rate * dt
-    state.steer += np.clip(target - state.steer, -max_change, max_change)
-
-
-def longitudinal_accel(speed: Array, controls: Controls, p: CarParams) -> Array:
-    """Acceleration along the direction the car points, before the stop/limit clamps."""
-    throttle = np.clip(controls.throttle, -1, 1)
-    forward = speed > STOP_SPEED
-    backward = speed < -STOP_SPEED
-
-    accel = np.zeros_like(speed)
-    # pushing forward: drive, or brake if we're rolling backwards
-    push = throttle > 0
-    accel = np.where(push & ~backward, throttle * p.max_accel * (1 - speed / p.max_speed), accel)
-    accel = np.where(push & backward, throttle * p.max_brake, accel)
-    # pulling back: brake while rolling forward, otherwise reverse
-    pull = throttle < 0
-    reverse_room = 1 - np.abs(speed) / p.max_reverse_speed
-    accel = np.where(pull & forward, throttle * p.max_brake, accel)
-    accel = np.where(pull & ~forward, throttle * p.max_accel * reverse_room, accel)
-
+@njit(cache=True)
+def accel_along_path(
+    speed: float,
+    throttle: float,
+    handbrake: float,
+    max_speed: float,
+    max_reverse_speed: float,
+    max_accel: float,
+    max_brake: float,
+) -> float:
+    """Acceleration along the direction of travel, before the stop/limit clamps."""
+    throttle = min(max(throttle, -1.0), 1.0)
+    accel = 0.0
+    if throttle > 0:
+        # drive, or brake if we're rolling backwards
+        if speed < -STOP_SPEED:
+            accel = throttle * max_brake
+        else:
+            accel = throttle * max_accel * (1 - speed / max_speed)
+    elif throttle < 0:
+        # brake while rolling forward, otherwise reverse
+        if speed > STOP_SPEED:
+            accel = throttle * max_brake
+        else:
+            accel = throttle * max_accel * (1 - abs(speed) / max_reverse_speed)
     # in the grip model the handbrake is just a rear brake
-    handbrake = np.clip(controls.handbrake, 0, 1) * 0.5 * p.max_brake
-    accel -= np.sign(speed) * handbrake
-    accel -= ROLLING_DRAG * speed
-    return accel
+    direction = (speed > 0) - (speed < 0)
+    accel -= direction * min(max(handbrake, 0.0), 1.0) * 0.5 * max_brake
+    return accel - ROLLING_DRAG * speed
 
 
-def step_grip(state: CarState, controls: Controls, p: CarParams, dt: float) -> None:
-    """Advance the grip model by `dt` seconds (semi-implicit Euler: speed first, then pose)."""
-    step_steering(state, controls, p, dt)
+@njit(cache=True)
+def _grip(
+    x: np.ndarray,
+    y: np.ndarray,
+    yaw: np.ndarray,
+    vx: np.ndarray,
+    vy: np.ndarray,
+    yaw_rate: np.ndarray,
+    steer: np.ndarray,
+    steer_in: np.ndarray,
+    throttle: np.ndarray,
+    handbrake: np.ndarray,
+    p: np.ndarray,
+    dt: float,
+) -> None:
+    lr, wheelbase, max_steer, max_steer_rate = p[0], p[1], p[2], p[3]
+    max_speed, max_reverse, max_accel, max_brake = p[4], p[5], p[6], p[7]
+    for i in range(x.shape[0]):
+        # steering moves towards its target at a limited rate, like a servo
+        target = min(max(steer_in[i], -1.0), 1.0) * max_steer
+        step = max_steer_rate * dt
+        steer[i] += min(max(target - steer[i], -step), step)
 
-    beta = np.arctan(p.lr / p.wheelbase * np.tan(state.steer))  # slip at the centre of gravity
-    speed = state.vx / np.cos(beta)  # signed speed along the direction of travel
+        beta = math.atan(lr / wheelbase * math.tan(steer[i]))  # slip at the centre of gravity
+        speed = vx[i] / math.cos(beta)  # signed speed along the direction of travel
+        accel = accel_along_path(
+            speed, throttle[i], handbrake[i], max_speed, max_reverse, max_accel, max_brake
+        )
+        new_speed = speed + accel * dt
+        # braking or drag stops the car at zero instead of pushing it the other way,
+        # unless the driver is holding brake at a standstill to reverse
+        crossed = new_speed * speed < 0
+        reversing = throttle[i] < 0 and speed <= STOP_SPEED
+        if crossed and not reversing:
+            new_speed = 0.0
+        new_speed = min(max(new_speed, -max_reverse), max_speed)
 
-    new_speed = speed + longitudinal_accel(speed, controls, p) * dt
-    # braking or drag stops the car at zero instead of pushing it the other way,
-    # unless the driver is holding brake at a standstill to reverse
-    crossed = np.sign(new_speed) * np.sign(speed) < 0
-    reversing = (controls.throttle < 0) & (speed <= STOP_SPEED)
-    new_speed = np.where(crossed & ~reversing, 0.0, new_speed)
-    new_speed = np.clip(new_speed, -p.max_reverse_speed, p.max_speed)
+        heading = yaw[i] + beta
+        x[i] += new_speed * math.cos(heading) * dt
+        y[i] += new_speed * math.sin(heading) * dt
+        yaw_rate[i] = new_speed * math.sin(beta) / lr
+        yaw[i] = (yaw[i] + yaw_rate[i] * dt + math.pi) % (2 * math.pi) - math.pi
+        vx[i] = new_speed * math.cos(beta)
+        vy[i] = new_speed * math.sin(beta)
 
-    heading = state.yaw + beta
-    state.x += new_speed * np.cos(heading) * dt
-    state.y += new_speed * np.sin(heading) * dt
-    state.yaw_rate = new_speed * np.sin(beta) / p.lr
-    state.yaw = np.mod(state.yaw + state.yaw_rate * dt + np.pi, 2 * np.pi) - np.pi
-    state.vx = new_speed * np.cos(beta)
-    state.vy = new_speed * np.sin(beta)
+
+def grip_params(p: CarParams) -> np.ndarray:
+    """The numbers `step_grip` needs, packed for the compiled loop."""
+    return np.array(
+        [
+            p.lr,
+            p.wheelbase,
+            p.max_steer,
+            p.max_steer_rate,
+            p.max_speed,
+            p.max_reverse_speed,
+            p.max_accel,
+            p.max_brake,
+        ]
+    )
+
+
+def step_grip(state: CarState, controls: Controls, p: CarParams | np.ndarray, dt: float) -> None:
+    """Advance the grip model by `dt` seconds (semi-implicit Euler: speed first, then pose).
+
+    Pass `grip_params(p)` instead of `p` in hot loops to skip packing it every call.
+    """
+    packed = grip_params(p) if isinstance(p, CarParams) else p
+    _grip(
+        state.x,
+        state.y,
+        state.yaw,
+        state.vx,
+        state.vy,
+        state.yaw_rate,
+        state.steer,
+        np.asarray(controls.steer, dtype=np.float64),
+        np.asarray(controls.throttle, dtype=np.float64),
+        np.asarray(controls.handbrake, dtype=np.float64),
+        packed,
+        dt,
+    )
 
 
 def rear_slip_angle(state: CarState, p: CarParams) -> Array:

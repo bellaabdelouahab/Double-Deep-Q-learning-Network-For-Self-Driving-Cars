@@ -11,12 +11,13 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
-from PIL import Image, ImageDraw
+from numba import njit
 from scipy import ndimage
 from scipy.spatial import cKDTree
+from skimage import draw
 
 from sdc import geometry as geo
 from sdc.geometry import Array
@@ -126,6 +127,7 @@ class Track:
     origin: Array = field(init=False)  # world position of grid cell (0, 0)'s corner
     free: np.ndarray = field(init=False)  # bool grid [row=y, col=x], True = drivable
     sdf: Array = field(init=False)  # metres to the nearest wall, negative inside walls
+    headings: Array = field(init=False)  # direction of each centre line segment
     length: float = field(init=False)
     _s: Array = field(init=False, repr=False)
 
@@ -135,6 +137,8 @@ class Track:
         closed = self.spec.closed
         self.left_wall = geo.offset(self.centerline, self.width / 2, closed)
         self.right_wall = geo.offset(self.centerline, -self.width / 2, closed)
+        starts, ends = geo.segments(self.centerline, closed)
+        self.headings = np.arctan2(ends[:, 1] - starts[:, 1], ends[:, 0] - starts[:, 0])
         cum = geo.cumulative_length(self.centerline, closed)
         self.length = float(cum[-1])
         self._s = cum
@@ -162,22 +166,21 @@ class Track:
         self.origin = lo
         cols, rows = np.ceil((hi - lo) / res).astype(int)
 
-        def to_px(points: Array) -> list[tuple[float, float]]:
-            px = (points - lo) / res
-            return [(float(x), float(y)) for x, y in px]
+        shape = (int(rows), int(cols))
 
-        image = Image.new("1", (int(cols), int(rows)), 0)
-        draw = ImageDraw.Draw(image)
+        def fill(points: Array) -> np.ndarray:
+            # a cell counts as inside when its centre is inside the polygon
+            px = (points - lo) / res - 0.5
+            return draw.polygon2mask(shape, px[:, ::-1])
+
         if self.closed:
             # fill the outer loop, then cut the inner one back out
             outer, inner = self.left_wall, self.right_wall
             if abs(geo.polygon_area(outer)) < abs(geo.polygon_area(inner)):
                 outer, inner = inner, outer
-            draw.polygon(to_px(outer), fill=1)
-            draw.polygon(to_px(inner), fill=0)
+            self.free = fill(outer) & ~fill(inner)
         else:
-            draw.polygon(to_px(np.vstack([self.left_wall, self.right_wall[::-1]])), fill=1)
-        self.free = np.array(image, dtype=bool)
+            self.free = fill(np.vstack([self.left_wall, self.right_wall[::-1]]))
 
         inside = ndimage.distance_transform_edt(self.free)
         outside = ndimage.distance_transform_edt(~self.free)
@@ -220,7 +223,13 @@ class Track:
             point, self.centerline, self.closed, hint=hint, window=None if hint is None else window
         )
 
-    def progress_delta(self, s_old: float, s_new: float) -> float:
+    def project_many(
+        self, x: Array, y: Array, hint: np.ndarray, window: int = 8
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """`project` for many cars at once: (segment, s, lateral) arrays."""
+        return _project_many(self.centerline, self._s, self.closed, x, y, hint, window)
+
+    def progress_delta(self, s_old: Any, s_new: Any) -> Any:
         """Metres gained along the track, handling the lap wrap on closed tracks."""
         ds = s_new - s_old
         if self.closed:
@@ -260,3 +269,43 @@ class Track:
     def _lerp(line: Array, i: int, t: float) -> Array:
         j = (i + 1) % len(line)
         return line[i] + (line[j] - line[i]) * t
+
+
+@njit(cache=True)
+def _project_many(
+    line: np.ndarray,
+    cum: np.ndarray,
+    closed: bool,
+    x: np.ndarray,
+    y: np.ndarray,
+    hint: np.ndarray,
+    window: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n_pts = line.shape[0]
+    m = n_pts if closed else n_pts - 1
+    seg = np.empty(x.shape[0], dtype=np.int64)
+    s = np.empty(x.shape[0])
+    lateral = np.empty(x.shape[0])
+    for c in range(x.shape[0]):
+        best = math.inf
+        if hint[c] < 0:
+            lo, hi = 0, m - 1
+        elif closed:
+            lo, hi = hint[c] - window, hint[c] + window
+        else:
+            lo, hi = max(0, hint[c] - window), min(m - 1, hint[c] + window)
+        for k in range(lo, hi + 1):
+            i = k % m
+            ax, ay = line[i, 0], line[i, 1]
+            bx, by = line[(i + 1) % n_pts, 0] - ax, line[(i + 1) % n_pts, 1] - ay
+            qx, qy = x[c] - ax, y[c] - ay
+            len_sq = max(bx * bx + by * by, 1e-12)
+            t = min(max((qx * bx + qy * by) / len_sq, 0.0), 1.0)
+            dx, dy = qx - bx * t, qy - by * t
+            d = math.sqrt(dx * dx + dy * dy)
+            if d < best:
+                best = d
+                seg[c] = i
+                s[c] = cum[i] + t * math.sqrt(len_sq)
+                lateral[c] = d if bx * qy - by * qx >= 0 else -d
+    return seg, s, lateral

@@ -69,6 +69,7 @@ src/sdc/
     car.py             CarProfile, scaling rules, footprint from PNG or explicit polygon
     physics.py         kinematic and dynamic models, blending, integrator (numba)
     collision.py       car outline samples checked against the distance field
+    field.py           compiled distance-field lookups shared by collision and the LiDAR
     lidar.py           sphere-traced LiDAR on the distance field (numba)
     rewards.py         reward terms (returned separately, never pre-summed)
     env.py             BatchedEnv: N cars, reset/step on arrays, autoreset, observation profiles
@@ -330,9 +331,10 @@ Drift is measured by the **rear tyre slip angle αr**: how much the rear tyres s
 
 ```
 controlled = clip((|αr| − α_min) / (α_max − α_min), 0, 1)       α_min ≈ 4°, α_max ≈ 25°
-drift_term = controlled · max(v_forward, 0) / v_max · [Δprogress > 0] · [vx > v_blend] · [drift on]
-drift_term ≤ drift_cap · v_max · dt_agent           (bounded per step; drift_cap is a setting, default 1.5)
+drift_term = drift_cap · controlled · max(v_forward, 0) · dt_agent · [Δprogress > 0] · [vx > v_blend] · [drift on]
 ```
+
+`drift_term` is in metres, like Δprogress: the distance driven while sliding, times `drift_cap` (a setting, default 1.5). It can never exceed `drift_cap · v_max · dt_agent` per step.
 
 - **Paid only while moving forward and making progress**, scaled by forward speed, and only above the blend speed. Spinning on the spot or reversing pays nothing.
 - **Spin:** a body slip angle above about 60° while vx > v_blend ends the episode as a crash. It is not checked at low speed or in reverse, where the angle is meaningless.
