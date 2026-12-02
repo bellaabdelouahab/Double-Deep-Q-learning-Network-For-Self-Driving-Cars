@@ -25,7 +25,7 @@ from sdc.paths import ensure_dir, runs_dir, tracks_dir
 from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.car import Car
-from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
+from sdc.sim.env import BatchedEnv, End, EnvSettings
 from sdc.sim.rewards import RewardWeights
 from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
@@ -42,7 +42,7 @@ from sdc.ui.training import LocalTraining
 from sdc.ui.widgets import PAD, Box, Label
 
 if TYPE_CHECKING:  # TensorFlow takes seconds to load; driving and drawing don't need it
-    from sdc.agents.ddqn import DDQN
+    from sdc.agents.base import Agent
     from sdc.training.trainer import TrainSettings
 
 BACKGROUND = (32, 34, 38, 255)
@@ -75,7 +75,7 @@ class Viewer(pyglet.window.Window):
     def __init__(
         self,
         env: BatchedEnv,
-        agent: DDQN | None,
+        agent: Agent | None,
         tracks: list[Track],
         human: bool = False,
         train_settings: TrainSettings | None = None,
@@ -417,7 +417,9 @@ class Viewer(pyglet.window.Window):
         if self.agent is None:
             actions = np.zeros((env.n, 3))
         else:
-            actions = DISCRETE_ACTIONS[self.agent.act(self.obs, env.context, deterministic=True)]
+            actions = self.agent.env_actions(
+                self.agent.act(self.obs, env.context, deterministic=True)
+            )
         if self.human:
             k, key = self.keys, pyglet.window.key
             pressed = Keys(k[key.LEFT], k[key.RIGHT], k[key.UP], k[key.DOWN], k[key.SPACE])
@@ -686,11 +688,9 @@ def watch(
     env = BatchedEnv(car, tracks[0], EnvSettings(cars=cars), seed=seed)
     agent = None
     if policy is not None:
-        from sdc.agents.ddqn import DDQN, DDQNSettings
+        from sdc.agents.policy import load_player
 
-        playing = DDQNSettings(batch_size=1, replay_size=1)  # no learning, no replay memory
-        agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
-        agent.load_policy(policy)
+        agent = load_player(policy, env.obs_size, env.context_size)
     viewer = Viewer(env, agent, tracks, human, train_settings)
     viewer.follow(follow)
     viewer.chase(human)

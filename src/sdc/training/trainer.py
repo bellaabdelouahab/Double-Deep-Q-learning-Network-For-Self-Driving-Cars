@@ -19,12 +19,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
-from sdc.agents.base import Transitions
+from sdc.agents.base import Agent, Transitions
 from sdc.agents.ddqn import DDQN, DDQNSettings
+from sdc.agents.sac import SAC, SACSettings
 from sdc.paths import tracks_dir
 from sdc.settings import Settings, SettingsError
 from sdc.sim.car import Car
@@ -81,8 +82,11 @@ class TrainSettings(Settings):
     # saved tracks (names in the tracks folder, or paths) trained on with the generated ones;
     # with train_tracks 0, only these
     track_files: tuple[str, ...] = ()
+    # ddqn: 30 discrete actions; sac: continuous controls, the main driver from Phase 6 on
+    algorithm: Literal["ddqn", "sac"] = "ddqn"
     env: EnvSettings = field(default_factory=EnvSettings)
     agent: DDQNSettings = field(default_factory=DDQNSettings)
+    sac: SACSettings = field(default_factory=SACSettings)
     tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
 
     def validate(self) -> None:
@@ -92,7 +96,12 @@ class TrainSettings(Settings):
             raise SettingsError("need at least one training track")
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
             raise SettingsError("intervals must be positive")
-        self.env.rewards.check_discount(self.agent.gamma)
+        self.env.rewards.check_discount(self.learner.gamma)
+
+    @property
+    def learner(self) -> DDQNSettings | SACSettings:
+        """The settings of the agent this run trains."""
+        return self.sac if self.algorithm == "sac" else self.agent
 
 
 def track_file(name: str) -> Path:
@@ -112,8 +121,14 @@ class EvalResult:
         return {k: round(v, 4) for k, v in self.__dict__.items()}
 
 
+def make_agent(s: TrainSettings, obs_size: int, context_size: int) -> DDQN | SAC:
+    if s.algorithm == "sac":
+        return SAC(obs_size, context_size, s.sac, s.seed)
+    return DDQN(obs_size, context_size, len(DISCRETE_ACTIONS), s.agent, s.seed)
+
+
 def evaluate(
-    agent: DDQN,
+    agent: Agent,
     car: Car,
     tracks: list[Track],
     settings: EnvSettings,
@@ -132,7 +147,7 @@ def evaluate(
         while not finished.all():
             if stop():
                 return None
-            out = env.step(DISCRETE_ACTIONS[agent.act(obs, env.context, deterministic=True)])
+            out = env.step(agent.env_actions(agent.act(obs, env.context, deterministic=True)))
             total += np.where(finished, 0, out.reward)
             done = (out.terminated | out.truncated) & ~finished
             for i in np.flatnonzero(done):
@@ -169,9 +184,7 @@ class Trainer:
         self.pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn)
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         self.env = BatchedEnv(self.car, self.pool, s.env, seed=s.seed)
-        self.agent = DDQN(
-            self.env.obs_size, self.env.context_size, len(DISCRETE_ACTIONS), s.agent, s.seed
-        )
+        self.agent = make_agent(s, self.env.obs_size, self.env.context_size)
         weights = s.env.rewards.vector()
         self.weights = lambda n: np.tile(weights, (n, 1))  # fixed weights for now (stage 1)
         self.best = -np.inf
@@ -193,6 +206,11 @@ class Trainer:
     def transitions(self) -> int:
         return self.agent.transitions
 
+    @property
+    def exploration(self) -> float:
+        """DDQN's epsilon; SAC explores through its own randomness, shown as 0."""
+        return self.agent.epsilon if isinstance(self.agent, DDQN) else 0.0
+
     def run(
         self,
         stop: Callable[[], bool] = lambda: False,
@@ -212,7 +230,7 @@ class Trainer:
         update_debt = 0.0
         episode_return = np.zeros(self.env.n)
         recent: dict[str, list[float]] = {"return": [], "laps": [], "crash": []}
-        stats = {"loss": float("nan"), "q": float("nan")}
+        stats = dict.fromkeys(self.agent.STATS, float("nan"))
         started, started_at = time.perf_counter(), self.transitions
         lidar = self.env.lidar
         self.report("start", {"angles": lidar.angles, "mount": lidar.mount, "goal": s.transitions})
@@ -222,7 +240,7 @@ class Trainer:
 
         while self.transitions < s.transitions and not stop():
             action = self.agent.act(obs, context)
-            out = self.env.step(DISCRETE_ACTIONS[action])
+            out = self.env.step(self.agent.env_actions(action))
             speed = pace() if pace is not None else 0.0
             if self.env.track is not shown_track:
                 shown_track = self.env.track
@@ -249,7 +267,7 @@ class Trainer:
             episode_return[done] = 0.0
 
             if self.agent.ready():
-                update_debt += self.env.n * s.agent.replay_ratio
+                update_debt += self.env.n * s.learner.replay_ratio
                 if update_debt >= 1:
                     steps = int(update_debt)
                     stats = self.agent.update(self.weights, steps)
@@ -260,7 +278,7 @@ class Trainer:
                 row = {
                     "transitions": self.transitions,
                     "updates": self.agent.updates,
-                    "epsilon": round(self.agent.epsilon, 4),
+                    "epsilon": round(self.exploration, 4),
                     "per_second": round((self.transitions - started_at) / elapsed),
                     "episodes": self.episodes,
                     **{k: round(float(np.mean(v)), 4) if v else "" for k, v in recent.items()},
@@ -297,7 +315,7 @@ class Trainer:
             "laps": env.travelled / env.track.length,
             "transitions": self.transitions,
             "episodes": self.episodes,
-            "epsilon": self.agent.epsilon,
+            "epsilon": self.exploration,
         }
 
     def _evaluate(self, stop: Callable[[], bool] = lambda: False) -> EvalResult | None:
