@@ -47,6 +47,10 @@ class DDQNSettings(Settings):
     # the values of the 30 actions differ by far less than the network's noise; scaling them
     # up for learning keeps the greedy action from flipping with every update
     reward_scale: float = 1.0
+    # acting, evaluation and saved policies use an exponential moving average of the online
+    # weights when > 0 (per update; 0.999 ~ the last 1,000 updates). The target net still copies
+    # the online one, so this smooths the policy's churn without slowing learning.
+    average_decay: float = 0.0
     epsilon_start: float = 1.0
     epsilon_end: float = 0.01
     epsilon_transitions: int = 60_000  # linear decay; slower decays learned much later in tests
@@ -63,6 +67,8 @@ class DDQNSettings(Settings):
             raise SettingsError("n_step must be at least 1")
         if self.reward_scale <= 0:
             raise SettingsError("reward_scale must be positive")
+        if not 0 <= self.average_decay < 1:
+            raise SettingsError("average_decay must be in [0, 1)")
         if self.replay_ratio <= 0 or self.target_update < 1:
             raise SettingsError("replay_ratio and target_update must be positive")
         if not 0 <= self.epsilon_end <= self.epsilon_start <= 1:
@@ -178,6 +184,11 @@ class DDQN:
         self.online = q_network(inputs, actions, s.hidden)
         self.target = q_network(inputs, actions, s.hidden)
         self.target.set_weights(self.online.get_weights())
+        # the net that acts: the online one, or its moving average
+        self.policy = self.online
+        if s.average_decay > 0:
+            self.policy = q_network(inputs, actions, s.hidden)
+            self.policy.set_weights(self.online.get_weights())
         self.optimizer = keras.optimizers.Adam(s.learning_rate, global_clipnorm=s.grad_clip)
         self.optimizer.build(self.online.trainable_variables)
         self.loss = keras.losses.Huber()
@@ -187,7 +198,7 @@ class DDQN:
         self.updates = 0
 
         spec = tf.TensorSpec([None, inputs], tf.float32)
-        self._q = tf.function(self.online, input_signature=[spec])
+        self._q = tf.function(self.policy, input_signature=[spec])
         self._train = tf.function(self._train_step)
 
     @property
@@ -250,6 +261,10 @@ class DDQN:
             loss = self.loss(y, q)
         variables = self.online.trainable_variables
         self.optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables, strict=True))
+        if self.policy is not self.online:
+            d = self.settings.average_decay
+            for avg, w in zip(self.policy.weights, self.online.weights, strict=True):
+                avg.assign(d * avg + (1.0 - d) * w)
         return loss, tf.reduce_mean(q)
 
     # --- saving ---
@@ -259,6 +274,8 @@ class DDQN:
         folder.mkdir(parents=True, exist_ok=True)
         self.online.save_weights(folder / "online.weights.h5")
         self.target.save_weights(folder / "target.weights.h5")
+        if self.policy is not self.online:
+            self.policy.save_weights(folder / "average.weights.h5")
         np.savez(folder / "optimizer.npz", *[v.numpy() for v in self.optimizer.variables])
         counters = {
             "transitions": self.transitions,
@@ -273,6 +290,9 @@ class DDQN:
     def load_state(self, folder: Path) -> None:
         self.online.load_weights(folder / "online.weights.h5")
         self.target.load_weights(folder / "target.weights.h5")
+        if self.policy is not self.online:
+            average = folder / "average.weights.h5"
+            self.policy.load_weights(average if average.exists() else folder / "online.weights.h5")
         with np.load(folder / "optimizer.npz") as data:
             for v, key in zip(self.optimizer.variables, data.files, strict=True):
                 v.assign(data[key])
@@ -283,8 +303,10 @@ class DDQN:
             self.replay.load(folder / "replay.npz")
 
     def save_policy(self, path: Path) -> None:
-        self.online.save(path)
+        self.policy.save(path)
 
     def load_policy(self, path: Path) -> None:
-        self.online.set_weights(keras.models.load_model(path, safe_mode=True).get_weights())
-        self.target.set_weights(self.online.get_weights())
+        weights = keras.models.load_model(path, safe_mode=True).get_weights()
+        self.online.set_weights(weights)
+        self.target.set_weights(weights)
+        self.policy.set_weights(weights)

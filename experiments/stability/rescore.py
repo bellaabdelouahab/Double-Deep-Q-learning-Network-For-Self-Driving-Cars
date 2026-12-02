@@ -30,7 +30,11 @@ def main() -> None:
         for policy in ("best.keras", "checkpoint"):
             agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
             if policy == "checkpoint":
-                agent.online.load_weights(runs / name / "checkpoint" / "online.weights.h5")
+                folder = runs / name / "checkpoint"
+                average = folder / "average.weights.h5"
+                agent.online.load_weights(
+                    average if average.exists() else folder / "online.weights.h5"
+                )
             else:
                 agent.load_policy(runs / name / policy)
             laps = [evaluate(agent, car, tracks, s.env, s.eval_cars, k).laps for k in range(6)]
