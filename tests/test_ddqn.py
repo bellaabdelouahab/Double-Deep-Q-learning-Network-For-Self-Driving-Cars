@@ -160,6 +160,22 @@ def test_state_and_policy_round_trip(tmp_path):
     assert agent.update(fixed) == pytest.approx(other.update(fixed))
 
 
+def test_steps_in_one_call_match_single_steps():
+    s = DDQNSettings(
+        batch_size=16, learning_starts=16, replay_size=100, hidden=(16,), target_update=3
+    )
+    one, many = DDQN(2, 5, 3, s, seed=0), DDQN(2, 5, 3, s, seed=0)
+    for agent in (one, many):
+        agent.add(batch(64))
+    singles = [one.update(fixed) for _ in range(4)]
+    stats = many.update(fixed, steps=4)  # crosses a target copy after the third
+    assert many.updates == 4
+    assert stats["loss"] == pytest.approx(np.mean([r["loss"] for r in singles]), rel=1e-4)
+    x = np.random.default_rng(0).normal(size=(8, 7)).astype(np.float32)
+    assert np.allclose(one.online(x), many.online(x), atol=1e-5)
+    assert np.allclose(one.target(x), many.target(x), atol=1e-5)
+
+
 def test_settings_are_checked():
     with pytest.raises(SettingsError):
         DDQNSettings(gamma=1.0)

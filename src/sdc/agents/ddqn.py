@@ -199,7 +199,7 @@ class DDQN:
 
         spec = tf.TensorSpec([None, inputs], tf.float32)
         self._q = tf.function(self.policy, input_signature=[spec])
-        self._train = tf.function(self._train_step)
+        self._train = tf.function(self._train_steps, reduce_retracing=True)
 
     @property
     def epsilon(self) -> float:
@@ -230,18 +230,49 @@ class DDQN:
     def ready(self) -> bool:
         return self.replay.size >= max(self.settings.learning_starts, self.settings.batch_size)
 
-    def update(self, weights: WeightSampler) -> dict[str, float]:
+    def update(self, weights: WeightSampler, steps: int = 1) -> dict[str, float]:
+        """`steps` gradient steps, run in one graph call: calling TensorFlow once per step cost
+        more than the steps themselves. Mean loss and Q over the steps."""
         s = self.settings
-        b = self.replay.sample(self.rng, s.batch_size)
-        reward, context = relabel(b["context"], b["terms"], weights(s.batch_size))
-        reward = reward * np.float32(s.reward_scale)
-        x = np.hstack([b["obs"], context])
-        x_next = np.hstack([b["next_obs"], context])
-        loss, q = self._train(x, b["action"], reward, x_next, b["terminated"], b["discount"])
-        self.updates += 1
-        if self.updates % s.target_update == 0:
-            self.target.set_weights(self.online.get_weights())
-        return {"loss": float(loss), "q": float(q)}
+        total, loss_sum, q_sum = steps, 0.0, 0.0
+        while steps > 0:
+            # stop at the next target copy, so it happens between the same steps as before
+            k = min(steps, s.target_update - self.updates % s.target_update)
+            n = k * s.batch_size
+            b = self.replay.sample(self.rng, n)
+            reward, context = relabel(b["context"], b["terms"], weights(n))
+            reward = reward * np.float32(s.reward_scale)
+            x = np.hstack([b["obs"], context])
+            x_next = np.hstack([b["next_obs"], context])
+            batches = [
+                a.reshape(k, s.batch_size, *a.shape[1:])
+                for a in (x, b["action"], reward, x_next, b["terminated"], b["discount"])
+            ]
+            loss, q = self._train(*batches)
+            loss_sum += float(loss) * k
+            q_sum += float(q) * k
+            self.updates += k
+            steps -= k
+            if self.updates % s.target_update == 0:
+                self.target.set_weights(self.online.get_weights())
+        return {"loss": loss_sum / total, "q": q_sum / total}
+
+    def _train_steps(
+        self,
+        x: tf.Tensor,
+        action: tf.Tensor,
+        reward: tf.Tensor,
+        x_next: tf.Tensor,
+        done: tf.Tensor,
+        discount: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        loss_sum, q_sum = tf.constant(0.0), tf.constant(0.0)
+        for i in tf.range(tf.shape(x)[0]):
+            loss, q = self._train_step(x[i], action[i], reward[i], x_next[i], done[i], discount[i])
+            loss_sum += loss
+            q_sum += q
+        steps = tf.cast(tf.shape(x)[0], tf.float32)
+        return loss_sum / steps, q_sum / steps
 
     def _train_step(
         self,

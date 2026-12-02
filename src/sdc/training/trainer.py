@@ -250,9 +250,10 @@ class Trainer:
 
             if self.agent.ready():
                 update_debt += self.env.n * s.agent.replay_ratio
-                while update_debt >= 1:
-                    stats = self.agent.update(self.weights)
-                    update_debt -= 1
+                if update_debt >= 1:
+                    steps = int(update_debt)
+                    stats = self.agent.update(self.weights, steps)
+                    update_debt -= steps
 
             if self.transitions >= self.next_log:
                 elapsed = time.perf_counter() - started
