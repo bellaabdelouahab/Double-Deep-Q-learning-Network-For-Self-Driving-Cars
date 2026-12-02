@@ -97,9 +97,13 @@ class Replay:
     _fields = ("obs", "next_obs", "context", "action", "terms", "terminated", "discount")
 
     def save(self, path: Path) -> None:
-        # stored oldest first, so loading into a different capacity keeps the newest
-        order = (self.next - self.size + np.arange(self.size)) % self.capacity
-        np.savez_compressed(path, **{f: getattr(self, f)[order] for f in self._fields})
+        # stored oldest first, so loading into a different capacity keeps the newest.
+        # Uncompressed: compressing a big buffer took minutes, which made stopping hang.
+        if self.size < self.capacity:  # not wrapped yet: views, no copy
+            arrays = {f: getattr(self, f)[: self.size] for f in self._fields}
+        else:
+            arrays = {f: np.roll(getattr(self, f), -self.next, axis=0) for f in self._fields}
+        np.savez(path, **arrays)
 
     def load(self, path: Path) -> None:
         with np.load(path) as data:

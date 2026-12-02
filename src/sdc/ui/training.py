@@ -68,6 +68,7 @@ class LocalTraining:
             self.paused,
             self.stopping,
         )
+        self.stop_asked = 0.0  # monotonic time Stop was pressed
         self.process = ctx.Process(target=_work, args=args, daemon=True)
         self.process.start()
 
@@ -94,8 +95,17 @@ class LocalTraining:
         else:
             self.paused.clear()
 
+    def kill(self) -> None:
+        """Stop it now, without saving. Checkpoints are swapped in whole, so the last one
+        on disk stays good and the run resumes from there."""
+        self.stopping.set()
+        if self.alive:
+            self.process.terminate()
+            self.process.join(5)
+
     def stop(self, wait: float = 0.0) -> None:
         """Ask the run to stop; it checkpoints first, so give it `wait` seconds to finish."""
+        self.stop_asked = self.stop_asked or time.monotonic()
         self.stopping.set()
         self.paused.clear()
         deadline = time.monotonic() + wait

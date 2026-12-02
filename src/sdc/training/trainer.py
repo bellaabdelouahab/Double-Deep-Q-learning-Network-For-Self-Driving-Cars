@@ -101,9 +101,16 @@ class EvalResult:
 
 
 def evaluate(
-    agent: DDQN, car: Car, tracks: list[Track], settings: EnvSettings, cars: int, seed: int
-) -> EvalResult:
-    """One deterministic episode per car on every track, same starts every time."""
+    agent: DDQN,
+    car: Car,
+    tracks: list[Track],
+    settings: EnvSettings,
+    cars: int,
+    seed: int,
+    stop: Callable[[], bool] = lambda: False,
+) -> EvalResult | None:
+    """One deterministic episode per car on every track, same starts every time.
+    None if `stop()` turned true before it finished."""
     env = BatchedEnv(car, tracks[0], settings.replace(cars=cars), seed=seed)
     laps, crashes, returns, speeds = [], [], [], []
     for k, track in enumerate(tracks):
@@ -111,6 +118,8 @@ def evaluate(
         total = np.zeros(cars)
         finished = np.zeros(cars, dtype=bool)
         while not finished.all():
+            if stop():
+                return None
             out = env.step(DISCRETE_ACTIONS[agent.act(obs, env.context, deterministic=True)])
             total += np.where(finished, 0, out.reward)
             done = (out.terminated | out.truncated) & ~finished
@@ -250,7 +259,8 @@ class Trainer:
                 self.next_log += s.log_every
 
             if self.transitions >= self.next_eval:
-                self._evaluate()
+                if self._evaluate(stop) is None:
+                    break  # stopped mid-evaluation: it's redone here after a resume
                 self.next_eval += s.eval_every
                 obs = self.env.reset()  # the next track from the pool
                 episode_return[:] = 0.0
@@ -276,9 +286,11 @@ class Trainer:
             "epsilon": self.agent.epsilon,
         }
 
-    def _evaluate(self) -> EvalResult:
+    def _evaluate(self, stop: Callable[[], bool] = lambda: False) -> EvalResult | None:
         s = self.settings
-        result = evaluate(self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed)
+        result = evaluate(self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed, stop)
+        if result is None:
+            return None  # stopped halfway; it runs again at the same point after a resume
         row = {"transitions": self.transitions, **result.as_row()}
         self._write("eval.csv", row)
         log.info("eval at %d: %s", self.transitions, result.as_row())
