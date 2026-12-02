@@ -420,7 +420,8 @@ class BatchedEnv:
 
         motion = np.column_stack(
             [
-                st.vx / p.max_speed,
+                # the hardware profile only has the wheel encoder, which locked wheels stop
+                (st.wheel if s.observation == "hardware" else st.vx) / p.max_speed,
                 st.vy / p.max_speed,
                 st.yaw_rate / self.max_yaw_rate,
                 self.accel / ACCEL_SCALE,
