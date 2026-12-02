@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "transitions": 400000,
+  "seed": 2,
+  "car": "red",
+  "train_tracks": 32,
+  "eval_tracks": 4,
+  "eval_cars": 4,
+  "eval_every": 50000,
+  "checkpoint_every": 100000,
+  "log_every": 10000,
+  "keep_replay": false,
+  "env": {
+    "schema": 1,
+    "cars": 16,
+    "physics_hz": 200,
+    "agent_hz": 20,
+    "episode_seconds": 60.0,
+    "stall_seconds": 3.0,
+    "stall_progress": 0.3,
+    "drift": false,
+    "blend_speed": 1.5,
+    "observation": "sim",
+    "action_delay": 0,
+    "observation_delay": 0,
+    "random_start": true,
+    "both_directions": true,
+    "collision_spacing": 0.02,
+    "lidar": {
+      "schema": 1,
+      "beams": 32,
+      "fov_deg": 270.0,
+      "max_range": 10.0,
+      "noise": 0.01,
+      "dropout": 0.0,
+      "scan_hz": 10.0,
+      "mount": null
+    },
+    "rewards": {
+      "schema": 1,
+      "progress": 1.0,
+      "speed": 0.0,
+      "time": 0.05,
+      "crash": 10.0,
+      "drift": 0.0
+    },
+    "drift_reward": {
+      "schema": 1,
+      "slip_min_deg": 4.0,
+      "slip_max_deg": 25.0,
+      "cap": 1.5,
+      "spin_deg": 60.0
+    }
+  },
+  "agent": {
+    "schema": 1,
+    "gamma": 0.995,
+    "learning_rate": 0.0001,
+    "batch_size": 256,
+    "replay_size": 1000000,
+    "learning_starts": 10000,
+    "replay_ratio": 0.25,
+    "target_update": 2000,
+    "n_step": 1,
+    "epsilon_start": 1.0,
+    "epsilon_end": 0.01,
+    "epsilon_transitions": 60000,
+    "epsilon_eval": 0.001,
+    "hidden": [
+      256,
+      256
+    ],
+    "grad_clip": 10.0,
+    "reward_scale": 10.0
+  },
+  "tracks": {
+    "schema": 1,
+    "size": 14.0,
+    "points": [
+      10,
+      20
+    ],
+    "detail_passes": 2,
+    "complexity": 0.45,
+    "smoothing": 3.0,
+    "min_radius": 2.0,
+    "width": [
+      1.4,
+      2.4
+    ],
+    "width_waves": 3,
+    "spacing": 0.25,
+    "resolution": 0.05,
+    "max_attempts": 200
+  }
+}

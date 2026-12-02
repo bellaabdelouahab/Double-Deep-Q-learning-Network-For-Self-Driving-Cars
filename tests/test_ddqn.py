@@ -165,6 +165,8 @@ def test_settings_are_checked():
         DDQNSettings(gamma=1.0)
     with pytest.raises(SettingsError):
         DDQNSettings(epsilon_start=0.1, epsilon_end=0.5)
+    with pytest.raises(SettingsError):
+        DDQNSettings(reward_scale=0.0)
 
 
 def tiny_run(**kw):

@@ -43,6 +43,10 @@ class DDQNSettings(Settings):
     replay_ratio: float = 0.25  # gradient updates per transition
     target_update: int = 2_000  # gradient updates between hard copies to the target net
     n_step: int = 1
+    # rewards are divided by the total weight, so a step of good driving is worth ~0.015 and
+    # the values of the 30 actions differ by far less than the network's noise; scaling them
+    # up for learning keeps the greedy action from flipping with every update
+    reward_scale: float = 1.0
     epsilon_start: float = 1.0
     epsilon_end: float = 0.01
     epsilon_transitions: int = 60_000  # linear decay; slower decays learned much later in tests
@@ -57,6 +61,8 @@ class DDQNSettings(Settings):
             raise SettingsError("replay must hold at least one batch")
         if self.n_step < 1:
             raise SettingsError("n_step must be at least 1")
+        if self.reward_scale <= 0:
+            raise SettingsError("reward_scale must be positive")
         if self.replay_ratio <= 0 or self.target_update < 1:
             raise SettingsError("replay_ratio and target_update must be positive")
         if not 0 <= self.epsilon_end <= self.epsilon_start <= 1:
@@ -217,6 +223,7 @@ class DDQN:
         s = self.settings
         b = self.replay.sample(self.rng, s.batch_size)
         reward, context = relabel(b["context"], b["terms"], weights(s.batch_size))
+        reward = reward * np.float32(s.reward_scale)
         x = np.hstack([b["obs"], context])
         x_next = np.hstack([b["next_obs"], context])
         loss, q = self._train(x, b["action"], reward, x_next, b["terminated"], b["discount"])
