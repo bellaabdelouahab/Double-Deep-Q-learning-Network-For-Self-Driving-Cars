@@ -225,12 +225,14 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 **Grip model (drift off): kinematic bicycle.** The tyres never slide. The rear tyre slip angle is zero by definition.
 
 **Drift model (drift on): dynamic bicycle.**
-- State: position x, y; yaw ψ; body velocities vx (forward), vy (sideways); yaw rate r; steering δ.
-- Slip angles: front `αf = δ − atan2(vy + lf·r, vx)`, rear `αr = −atan2(vy − lr·r, vx)`.
+- State: position x, y; yaw ψ; body velocities vx (forward), vy (sideways); yaw rate r; steering δ; the motor's delivered throttle; the slip angles the tyres have built up.
+- Slip angles: front `αf = δ − atan2(vy + lf·r, vx)`, rear `αr = −atan2(vy − lr·r, vx)`. The tyres reach them with a lag over `tyre.relaxation` metres rolled (relaxation length, default 5 cm), which damps sudden transients as real tyres do.
 - Lateral tyre force from a simplified Pacejka curve `F = μ·N·sin(C·atan(B·α))`. It grows with slip, peaks and then falls, which is what lets the rear break loose.
-- **Normal loads are static**, split between axles by the centre-of-gravity position. There is no load transfer in v2, so lift-off and braking oversteer are not modelled. This is a known simplification that can be added later.
-- Longitudinal force from throttle and brake. The combined force per tyre is limited to `μ·N` (friction circle), so braking or accelerating in a turn reduces grip.
-- **Handbrake, one model:** the rear wheels lock. Under the friction circle a sliding locked wheel spends its grip on longitudinal friction, so rear lateral force collapses and the rear can swing out. There is no separate grip multiplier.
+- **Load transfer:** the normal loads shift with longitudinal acceleration, `ΔN = m·a·h/L` with the centre-of-gravity height `cg_height` (default 12% of length). Braking loads the front and lightens the rear, so braking into a corner rotates the car (trail braking) and lifting off can step the rear out; power loads the rear. Lateral transfer needs two wheels per axle and is left out of the single-track model.
+- Longitudinal force from throttle and brake, brakes split by the current loads. The combined force per tyre is limited to `μ·N` (friction circle), so braking or accelerating in a turn reduces grip; power oversteer and front lock-up (understeer) come out of it.
+- **Handbrake, proportional:** it pulls the rear wheels back with up to `handbrake` × the rear tyres' static grip. A light pull brakes the rear and, through the friction circle, already eases its sideways grip; once the pull beats the rear grip, the wheels lock: a locked wheel spends all its grip on friction against the way it slides, so the rear swings out.
+- **Drive:** the motor follows the throttle with a first-order lag (`motor_lag`, 60 ms), on top of the servo's steering rate. Rolling drag plus air drag (`drag` × speed²).
+- **Surface:** optional low-grip patches (`surface`, dust or a wet spot) scale μ where they lie, fading out at their edge. They are drawn in the viewer but not observed, as a driver doesn't see them either.
 - **Low speed:** below a blend speed the model blends into the kinematic model, as F1TENTH's simulator does. The blend speed is chosen from the time step so the dynamic model stays stable above it (starting value 1.5 m/s at 200 Hz). A test sweeps speeds and steering to prove there is no blow-up.
 
 **Integrator:** semi-implicit (symplectic) Euler at 200 Hz. It is checked against RK4 in tests, and RK4 is a setting if accuracy problems appear.
@@ -241,7 +243,7 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 
 **Timing:** physics substeps at 200 Hz. The agent acts at 20 Hz and its controls are held in between. Both rates are settings.
 
-**Drift toggle:** "drift off" selects the grip model, and the handbrake then acts as an ordinary brake on the rear wheels. "Drift on" selects the dynamic model with the locking handbrake. The toggle is also an input to the model (section 8), so one model handles both.
+**Drift toggle:** "drift off" selects the grip model (with the same motor lag and drag), and the handbrake then acts as an ordinary proportional brake on the rear wheels. "Drift on" selects the dynamic model with the locking handbrake. The toggle is also an input to the model (section 8), so one model handles both.
 
 ## 7. Sensors, observation, actions
 

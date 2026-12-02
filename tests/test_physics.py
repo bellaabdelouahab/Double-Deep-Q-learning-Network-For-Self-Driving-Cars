@@ -1,3 +1,4 @@
+import dataclasses
 import math
 
 import numpy as np
@@ -232,3 +233,87 @@ def test_drift_model_converges_with_smaller_steps():
     coarse, fine = manoeuvre(DT), manoeuvre(DT / 4)
     assert math.hypot(coarse.x[0] - fine.x[0], coarse.y[0] - fine.y[0]) < 0.1
     assert abs(coarse.yaw[0] - fine.yaw[0]) < 0.1
+
+
+# --- realism: load transfer, proportional handbrake, drag, motor lag, tyre relaxation ---
+
+
+def corner(p, steer, throttle, handbrake, steps, v0=6.0, settle=None):
+    """Drive the drift model from v0; `settle` first holds that throttle for a second."""
+    st = CarState.zeros(1)
+    st.vx[:] = v0
+    packed = drift_params(p, 1.5)
+    hold = Controls(np.array([steer]), np.array([settle or 0.0]), np.zeros(1))
+    for _ in range(200 if settle is not None else 0):
+        step_drift(st, hold, packed, 0.005)
+    go = Controls(np.array([steer]), np.array([throttle]), np.array([handbrake]))
+    rows = []
+    for _ in range(steps):
+        step_drift(st, go, packed, 0.005)
+        rows.append((st.vx[0], st.yaw_rate[0], math.degrees(rear_slip_angle(st, p)[0])))
+    return np.array(rows)
+
+
+def test_handbrake_is_proportional():
+    p = Car.builtin().params()
+    speed = [corner(p, 0.0, 0.0, pull, 20)[-1, 0] for pull in (0.0, 0.3, 1.0)]
+    assert speed[0] > speed[1] > speed[2]  # a light pull brakes, a hard one more
+    slip = [np.abs(corner(p, 0.5, 0.0, pull, 100)[:, 2]).max() for pull in (0.0, 0.3, 1.0)]
+    assert slip[0] < slip[1] < slip[2] and slip[2] > 30  # and in a turn the rear lets go
+
+
+def test_braking_shifts_weight_forward():
+    """Braking into a corner turns the car in more with a high centre of gravity."""
+    p = Car.builtin().params()
+    rows = {}
+    for h in (0.01, 0.15):
+        rows[h] = corner(dataclasses.replace(p, cg_height=h), 0.5, -1.0, 0.0, 30, settle=0.9)
+    assert rows[0.15][:, 2].max() > rows[0.01][:, 2].max() + 2  # degrees of rear slip
+    assert rows[0.15][-1, 1] > 1.2 * rows[0.01][-1, 1]  # yaw rate
+
+
+def test_air_drag_slows_a_fast_car():
+    p = Car.builtin().params()
+    still = corner(dataclasses.replace(p, drag=0.0), 0.0, 0.0, 0.0, 400, v0=8.0)[-1, 0]
+    assert corner(p, 0.0, 0.0, 0.0, 400, v0=8.0)[-1, 0] < still - 0.3
+
+
+def test_motor_follows_the_throttle_with_a_lag():
+    for lag, low, high in ((0.06, 0.4, 0.8), (0.0, 1.0, 1.0)):
+        p = dataclasses.replace(Car.builtin().params(), motor_lag=lag)
+        st = CarState.zeros(1)
+        for _ in range(10):  # 50 ms
+            step_grip(st, Controls(np.zeros(1), np.ones(1), np.zeros(1)), p, 0.005)
+        assert low <= st.drive[0] <= high
+
+
+def test_tyres_build_slip_over_distance():
+    p = Car.builtin().params()
+    slip = {}
+    for relax in (0.0, 0.05):
+        st = CarState.zeros(1)
+        st.vx[:] = 5.0
+        st.steer[:] = p.max_steer
+        step_drift(
+            st,
+            Controls(np.ones(1), np.zeros(1), np.zeros(1)),
+            drift_params(dataclasses.replace(p, relaxation=relax), 1.5),
+            0.005,
+        )
+        slip[relax] = st.slip_f[0]
+    assert slip[0.05] < 0.6 * slip[0.0]  # 2.5 cm rolled of a 5 cm relaxation length
+
+
+def test_low_grip_patches():
+    from sdc.sim.surface import SurfaceSettings, grip_at, patches
+    from sdc.sim.track_gen import TrackPool
+
+    track = TrackPool(1, seed=3).tracks[0]
+    s = SurfaceSettings(patches_per_10m=2.0)
+    found = patches(track, s)
+    assert len(found) == round(2.0 * track.length / 10)
+    assert (patches(track, s) == found).all()  # the same track, the same patches
+    x, y, r, g = found[0]
+    at = grip_at(found[:1], np.array([x, x + r / 2, x + 2 * r]), np.array([y, y, y]))
+    assert at == pytest.approx([g, 1 - (1 - g) / 2, 1.0])
+    assert len(patches(track, SurfaceSettings())) == 0
