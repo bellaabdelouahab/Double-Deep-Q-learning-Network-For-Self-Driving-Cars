@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import ClassVar, Literal
@@ -42,6 +43,9 @@ THROTTLE_LEVELS = (1.0, 0.0, -1.0)
 DISCRETE_ACTIONS = np.array(
     [(s, t, h) for s in STEER_LEVELS for t in THROTTLE_LEVELS for h in (0.0, 1.0)]
 )
+
+# draws reward weights (k, 5) and drift on/off (k,) for k cars starting an episode
+ContextSampler = Callable[[np.random.Generator, int], tuple[Array, Array]]
 
 
 class End(IntEnum):
@@ -129,10 +133,13 @@ class BatchedEnv:
         self.lidar = Lidar(s.lidar, mount=(float(np.max(car.footprint[:, 0])), 0.0))
         self.scan_every = max(1, round(s.agent_hz / s.lidar.scan_hz))
         self.weights = s.rewards.vector()
+        # None: every car drives with `weights` and `settings.drift`; set, each episode draws
+        # its own (the generalist, design section 8)
+        self.sampler: ContextSampler | None = None
         p = self.params
         beta = math.atan(p.lr / p.wheelbase * math.tan(p.max_steer))
         self.max_yaw_rate = p.max_speed * math.sin(beta) / p.lr
-        self._context = self._make_context()
+        self._car_part = self._make_car_context()
         self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 5)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
         self._allocate()
@@ -140,18 +147,22 @@ class BatchedEnv:
     # --- public ---
 
     def set_rewards(self, weights: RewardWeights) -> None:
-        """Change the reward weights mid-run; the context (what the policy sees) follows."""
+        """Change every car's reward weights mid-run; the context (what the policy sees)
+        follows."""
         self.weights = weights.vector()
-        self._context = self._make_context()
+        self.car_weights[:] = self.weights
 
     @property
     def context(self) -> Array:
         """Settings the model is conditioned on, (cars, context_size)."""
-        return np.repeat(self._context[None], self.n, axis=0)
+        w = self.car_weights / np.abs(self.car_weights).sum(axis=1, keepdims=True)
+        drift = np.where(self.car_drift, 1.0, -1.0)[:, None]
+        car = np.repeat(self._car_part[None], self.n, axis=0)
+        return np.hstack([car, drift, w]).astype(np.float32)
 
     @property
     def context_size(self) -> int:
-        return len(self._context)
+        return len(self._car_part) + 1 + len(rewards.TERMS)
 
     def reset(self, seed: int | None = None, track: Track | None = None) -> np.ndarray:
         """Start every car on a fresh episode. Picks a new track from the pool unless given."""
@@ -176,8 +187,20 @@ class BatchedEnv:
         controls.handbrake[:] = applied[:, 2] > 0.5
 
         crash = np.zeros(n, dtype=bool)
+        drifting = self.car_drift
+        mixed = drifting.any() and not drifting.all()
+        if mixed:
+            gripping = ~drifting
+            drift_controls, grip_controls = controls.subset(drifting), controls.subset(gripping)
         for _ in range(s.substeps):
-            if s.drift:
+            if mixed:  # each model steps its own cars
+                part = self.state.subset(drifting)
+                step_drift(part, drift_controls, self.drift, self.dt)
+                self.state.assign(drifting, part)
+                part = self.state.subset(gripping)
+                step_grip(part, grip_controls, self.grip, self.dt)
+                self.state.assign(gripping, part)
+            elif drifting.all():
                 step_drift(self.state, controls, self.drift, self.dt)
             else:
                 step_grip(self.state, controls, self.grip, self.dt)
@@ -218,12 +241,12 @@ class BatchedEnv:
             rear_slip_angle(self.state, p),
             self.state.vx,
             progress,
-            s.drift,
+            drifting,
             s.blend_speed,
             self.agent_dt,
             s.drift_reward,
         )
-        reward = rewards.combine(terms, self.weights)
+        reward = rewards.combine(terms, self.car_weights)
 
         self._observe(scan_mask=(self.steps % self.scan_every == 0))
         final_obs = self._delayed_obs()
@@ -259,6 +282,8 @@ class BatchedEnv:
         self.steps = np.zeros(n, dtype=np.int64)
         self.scan = np.zeros((n, s.lidar.beams))
         self.last_controls = np.zeros((n, 3))
+        self.car_weights: Array = np.tile(self.weights, (n, 1))
+        self.car_drift: np.ndarray = np.full(n, s.drift)
         zeros = np.zeros((n, 3))
         self._actions: deque[Array] = deque([zeros] * (s.action_delay + 1), s.action_delay + 1)
         empty = np.zeros((n, self.obs_size), dtype=np.float32)
@@ -293,6 +318,8 @@ class BatchedEnv:
         )
         self.direction[mask] = direction
         self.segment[mask] = -1
+        if self.sampler is not None:
+            self.car_weights[mask], self.car_drift[mask] = self.sampler(self.rng, k)
         seg, arc, lat = track.project_many(
             self.state.x[mask], self.state.y[mask], self.segment[mask]
         )
@@ -349,9 +376,9 @@ class BatchedEnv:
     def _delayed_obs(self) -> np.ndarray:
         return self._obs[0].copy()
 
-    def _make_context(self) -> Array:
+    def _make_car_context(self) -> Array:
+        """The car's part of the context; drift on/off and the reward weights follow it."""
         s, p = self.settings, self.params
-        w = self.weights / np.abs(self.weights).sum()
         values = [
             p.length / REF_LENGTH - 1,
             p.width / REF_WIDTH - 1,
@@ -359,5 +386,5 @@ class BatchedEnv:
         ]
         if s.observation == "sim":
             values.append(p.mu - 1)
-        values += [p.max_speed / REF_SPEED - 1, 1.0 if s.drift else -1.0, *w]
+        values.append(p.max_speed / REF_SPEED - 1)
         return np.array(values, dtype=np.float32)

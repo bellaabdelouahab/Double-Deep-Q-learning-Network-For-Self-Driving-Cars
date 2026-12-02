@@ -82,7 +82,7 @@ def drift_term(
     rear_slip: Array,
     vx: Array,
     progress: Array,
-    drift_on: bool,
+    drift_on: bool | np.ndarray,  # per car, or for all
     blend_speed: float,
     dt: float,
     s: DriftSettings,
@@ -90,9 +90,10 @@ def drift_term(
     """Metres driven while sliding, times `cap`: a full drift pays up to `cap` times what the
     same distance of clean progress pays. Nothing in reverse, at low speed or without progress.
     """
-    if not drift_on:
+    drift_on = np.asarray(drift_on, dtype=bool)
+    if not drift_on.any():
         return np.zeros_like(vx)
     lo, hi = math.radians(s.slip_min_deg), math.radians(s.slip_max_deg)
     controlled = np.clip((np.abs(rear_slip) - lo) / (hi - lo), 0, 1)
     term = s.cap * controlled * np.maximum(vx, 0) * dt
-    return np.where((progress > 0) & (vx > blend_speed), term, 0.0)
+    return np.where((progress > 0) & (vx > blend_speed) & drift_on, term, 0.0)

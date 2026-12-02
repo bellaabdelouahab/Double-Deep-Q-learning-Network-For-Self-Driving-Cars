@@ -51,6 +51,11 @@ class CarState:
     def subset(self, mask: np.ndarray) -> CarState:
         return CarState(*(getattr(self, f.name)[mask] for f in fields(self)))
 
+    def assign(self, mask: np.ndarray, part: CarState) -> None:
+        """Write `part` (from `subset(mask)`) back into the masked cars."""
+        for f in fields(self):
+            getattr(self, f.name)[mask] = getattr(part, f.name)
+
     def reset(self, mask: np.ndarray, x: Array, y: Array, yaw: Array) -> None:
         """Put the masked cars at new poses, standing still."""
         self.x[mask], self.y[mask], self.yaw[mask] = x, y, yaw
@@ -67,6 +72,9 @@ class Controls:
     @classmethod
     def zeros(cls, n: int) -> Controls:
         return cls(np.zeros(n), np.zeros(n), np.zeros(n))
+
+    def subset(self, mask: np.ndarray) -> Controls:
+        return Controls(self.steer[mask], self.throttle[mask], self.handbrake[mask])
 
 
 @njit(cache=True)

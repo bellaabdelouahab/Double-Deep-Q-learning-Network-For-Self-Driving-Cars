@@ -35,8 +35,10 @@ class Transitions:
 def relabel(
     context: np.ndarray, terms: np.ndarray, weights: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Rewards and contexts for new weights (Abels et al. 2019, diverse experience replay)."""
+    """Rewards and contexts for new weights (Abels et al. 2019, diverse experience replay).
+    Rows of NaN keep the weights they were driven with, which the context holds."""
     context = context.copy()
+    weights = np.where(np.isnan(weights), context[:, -WEIGHT_SLOTS:], weights)
     context[:, -WEIGHT_SLOTS:] = weights / np.abs(weights).sum(axis=1, keepdims=True)
     return rewards.combine(terms, weights).astype(np.float32), context
 

@@ -305,6 +305,8 @@ Related research:
 
   Each stage starts when evaluation on the previous stage passes a threshold.
 
+  As built (`training/context.py`): stage 1 is the run's own settings; stage 2 mixes in drift off (`drift_share`); stage 3 samples reward weights per episode and relabels `relabel_share` of each batch, keeping the rest at the weights they were driven with. Car randomisation (stage 2 here) waits until the physics takes per-car parameters. `experiments/generalist/style.py` checks the result: the same policy under five styles.
+
 ### 8.2 Limits
 
 - It generalises **within the ranges it was trained on**. A car twice as big as anything seen in training is a guess. The training ranges are settings, and the UI warns when a setting is outside them.
