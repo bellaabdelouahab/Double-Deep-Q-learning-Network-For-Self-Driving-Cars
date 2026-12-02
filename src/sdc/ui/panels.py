@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from sdc.paths import runs_dir
 from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.rewards import RewardWeights
+from sdc.training.library import RunInfo, list_runs
 from sdc.ui.editor import WIDTH_RANGE
 from sdc.ui.menu import Tab
 from sdc.ui.widgets import (
@@ -233,5 +235,88 @@ def drive_tab(v: Viewer) -> Tab:
     return Tab("Drive", body, update)
 
 
+def library_tab(v: Viewer) -> Tab:
+    """Runs on disk and what their evaluations drove: the best, or any point in training."""
+    runs: list[RunInfo] = []
+    chosen = {"run": 0, "eval": -1}  # eval: index into the run's recorded evaluations
+    about = Label("\n".join(" " * 60 for _ in range(3)))
+    watching = Label(" " * 60, DIM)
+
+    def run() -> RunInfo | None:
+        return runs[chosen["run"]] if runs else None
+
+    def refresh() -> None:
+        current = run()
+        name = current.name if current else None
+        runs[:] = [r for r in list_runs(runs_dir()) if r.recorded()]
+        names = [r.name for r in runs]
+        chosen["run"] = names.index(name) if name in names else 0
+
+    def step_run(by: int) -> Callable[[], None]:
+        def go() -> None:
+            refresh()
+            if runs:
+                chosen["run"] = (chosen["run"] + by) % len(runs)
+                chosen["eval"] = -1
+
+        return go
+
+    def best(r: RunInfo) -> int:
+        """Index of the best evaluation that has a recording."""
+        recorded = r.recorded()
+        scores = {int(row["transitions"]): row["laps"] for row in r.evals}
+        return max(range(len(recorded)), key=lambda k: scores.get(recorded[k], -1.0))
+
+    def show(index: int | None = None) -> None:
+        r = run()
+        if r is None:
+            return
+        recorded = r.recorded()
+        chosen["eval"] = (best(r) if index is None else index) % len(recorded)
+        v.watch_recording(r, recorded[chosen["eval"]])
+
+    def step_eval(by: int) -> Callable[[], None]:
+        def go() -> None:
+            r = run()
+            if r is not None:
+                show((chosen["eval"] if chosen["eval"] >= 0 else best(r)) + by)
+
+        return go
+
+    def update() -> None:
+        r = run()
+        if r is None:
+            about.text = "no runs with recorded drives yet\ntrain one, or bring one in with\n"
+            about.text += "sdc import <run folder or .zip>"
+        else:
+            weights = ", ".join(f"{k} {w:g}" for k, w in r.weights.items() if w)
+            about.text = f"{r.name}  ({chosen['run'] + 1} of {len(runs)})\n{r.summary()}\n{weights}"
+        if v.playback is not None:
+            pb = v.playback
+            score = next(
+                (row["laps"] for row in pb.run.evals if row["transitions"] == pb.transitions), None
+            )
+            shown = f"{score:.2f} laps" if score is not None else ""
+            watching.text = f"watching {pb.run.name} at {pb.transitions:,} {shown}"
+        else:
+            watching.text = v.library_status or "pick a run, then Best or a point in training"
+
+    refresh()
+    body = Column(
+        Heading("Runs"),
+        Row(Button("< Previous", step_run(-1)), Button("Next run >", step_run(1))),
+        about,
+        Heading("Watch its evaluation drives"),
+        Row(
+            Button("Best", show),
+            Button("< Earlier", step_eval(-1)),
+            Button("Later >", step_eval(1)),
+        ),
+        Row(Button("Next track  N", v.next_track), Button("Stop replay", v.stop_playback)),
+        watching,
+    )
+    return Tab("Library", body, update)
+
+
 def tabs(v: Viewer) -> list[Tab]:
-    return [track_tab(v), car_tab(v), train_tab(v), rewards_tab(v), drive_tab(v)]
+    return [track_tab(v), car_tab(v), train_tab(v), rewards_tab(v), drive_tab(v), library_tab(v)]
