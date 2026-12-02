@@ -174,6 +174,14 @@ def test_generated_track_is_valid_and_reproducible():
     assert cfg.width[0] - 1e-9 <= widths.min() and widths.max() <= cfg.width[1] + 1e-9
 
 
+def test_generated_tracks_turn_both_ways():
+    # a plain blob only ever turns left (ccw); dents and chicanes add right turns
+    for seed in range(5):
+        spec = generate(np.random.default_rng(seed))
+        k = geo.curvature(np.array(spec.centerline), closed=True)
+        assert (k < -0.05).any() and (k > 0.05).any()
+
+
 def test_generated_tracks_differ():
     rng = np.random.default_rng(1)
     assert generate(rng).content_hash() != generate(rng).content_hash()
@@ -183,11 +191,13 @@ def test_generator_settings_are_checked():
     with pytest.raises(SettingsError):
         TrackGenSettings(width=(2.0, 1.0))
     with pytest.raises(SettingsError):
-        TrackGenSettings(control_points=(3, 5))
+        TrackGenSettings(points=(3, 5))
+    with pytest.raises(SettingsError):
+        TrackGenSettings(complexity=1.0)
 
 
 def test_impossible_settings_give_up():
-    cfg = TrackGenSettings(radius=1.0, width=(3.0, 3.0), max_attempts=3)
+    cfg = TrackGenSettings(size=1.0, width=(3.0, 3.0), max_attempts=3)
     with pytest.raises(RuntimeError):
         generate(np.random.default_rng(0), cfg)
 

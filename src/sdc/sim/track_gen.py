@@ -1,15 +1,24 @@
-"""Random closed tracks for training, so the agent learns to drive instead of memorising one map."""
+"""Random closed tracks for training, so the agent learns to drive instead of memorising one map.
+
+Shape: scatter points, take their convex hull, then split every edge and push the midpoint in
+or out a random amount, a few times over. Pushing in makes the dents, hairpins and chicanes
+that a plain hull or circle never has. The outline is then blurred along its length to round
+off sharp corners (a spline through the points would keep them sharp), and checked like a
+drawn track.
+"""
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import ClassVar
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial import ConvexHull
 
 from sdc import geometry as geo
+from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
 from sdc.sim.track import Track, TrackSpec, find_problems
 
@@ -18,21 +27,23 @@ from sdc.sim.track import Track, TrackSpec, find_problems
 class TrackGenSettings(Settings):
     SCHEMA: ClassVar[int] = 1
 
-    radius: float = 12.0  # rough size of the loop, metres
-    radius_jitter: float = 0.35  # how far control points stray from the circle, as a fraction
-    control_points: tuple[int, int] = (8, 14)
+    size: float = 14.0  # points are scattered in a square of this half-width, metres
+    points: tuple[int, int] = (10, 20)
+    detail_passes: int = 2  # rounds of splitting edges
+    complexity: float = 0.45  # how far midpoints move, as a fraction of the edge length
+    smoothing: float = 1.5  # blur along the outline, metres; bigger = rounder corners
     width: tuple[float, float] = (1.4, 2.4)
     width_waves: int = 3  # how many times the width narrows and widens per lap
     spacing: float = 0.25
     resolution: float = 0.05
-    max_attempts: int = 100
+    max_attempts: int = 200
 
     def validate(self) -> None:
-        if not 0 <= self.radius_jitter < 1:
-            raise SettingsError("radius_jitter must be in [0, 1)")
-        lo, hi = self.control_points
+        lo, hi = self.points
         if not 4 <= lo <= hi:
-            raise SettingsError("control_points must be at least 4, as (min, max)")
+            raise SettingsError("points must be (min, max) with min >= 4")
+        if not 0 <= self.complexity < 1:
+            raise SettingsError("complexity must be in [0, 1)")
         if not 0 < self.width[0] <= self.width[1]:
             raise SettingsError("width must be (min, max) with 0 < min <= max")
 
@@ -43,17 +54,11 @@ def generate(
     """A random valid closed track. Raises RuntimeError if none is found within max_attempts."""
     cfg = settings or TrackGenSettings()
     for _ in range(cfg.max_attempts):
-        n = int(rng.integers(cfg.control_points[0], cfg.control_points[1] + 1))
-        step = 2 * math.pi / n
-        angles = np.arange(n) * step + rng.uniform(-0.3, 0.3, n) * step
-        radii = cfg.radius * (1 + rng.uniform(-cfg.radius_jitter, cfg.radius_jitter, n))
-        control = np.column_stack([radii * np.cos(angles), radii * np.sin(angles)])
-
-        line = geo.resample(geo.catmull_rom(control, 16, closed=True), cfg.spacing, closed=True)
+        line = _smooth(_control_polygon(rng, cfg), cfg)
 
         frac = geo.cumulative_length(line, closed=True)[:-1] / geo.total_length(line, True)
         lo, hi = cfg.width
-        wave = np.sin(2 * math.pi * cfg.width_waves * frac + rng.uniform(0, 2 * math.pi))
+        wave = np.sin(2 * np.pi * cfg.width_waves * frac + rng.uniform(0, 2 * np.pi))
         widths = (lo + hi) / 2 + (hi - lo) / 2 * wave
 
         if find_problems(line, widths, closed=True):
@@ -66,6 +71,30 @@ def generate(
             resolution=cfg.resolution,
         )
     raise RuntimeError(f"no valid track after {cfg.max_attempts} attempts; loosen the settings")
+
+
+def _control_polygon(rng: np.random.Generator, cfg: TrackGenSettings) -> Array:
+    n = int(rng.integers(cfg.points[0], cfg.points[1] + 1))
+    scatter = rng.uniform(-cfg.size, cfg.size, size=(n, 2))
+    poly = scatter[ConvexHull(scatter).vertices]  # counter-clockwise
+
+    for _ in range(cfg.detail_passes):
+        nxt = np.roll(poly, -1, axis=0)
+        edge = nxt - poly
+        length = np.linalg.norm(edge, axis=1, keepdims=True)
+        inward = np.column_stack([-edge[:, 1], edge[:, 0]]) / length  # left of a ccw loop
+        push = rng.uniform(-1, 1, size=(len(poly), 1)) * cfg.complexity * length
+        mids = (poly + nxt) / 2 + inward * push
+        poly = np.column_stack([poly, mids]).reshape(-1, 2)
+    return poly
+
+
+def _smooth(poly: Array, cfg: TrackGenSettings) -> Array:
+    line = geo.resample(poly, cfg.spacing, closed=True)
+    sigma = cfg.smoothing / cfg.spacing
+    line = gaussian_filter1d(line, sigma, axis=0, mode="wrap")
+    # blurring shrinks the loop a little and bunches points up; space them out again
+    return geo.resample(line, cfg.spacing, closed=True)
 
 
 class TrackPool:
