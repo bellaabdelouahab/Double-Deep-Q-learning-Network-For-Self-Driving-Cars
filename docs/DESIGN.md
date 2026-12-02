@@ -66,8 +66,9 @@ src/sdc/
   sim/
     track.py           Track: centre line, widths, filled grid, signed distance field, checkpoints, progress
     track_gen.py       random track generator + cached track pool
-    car_profile.py     CarProfile, scaling rules, footprint from PNG or explicit polygon
+    car.py             CarProfile, scaling rules, footprint from PNG or explicit polygon
     physics.py         kinematic and dynamic models, blending, integrator (numba)
+    collision.py       car outline samples checked against the distance field
     lidar.py           sphere-traced LiDAR on the distance field (numba)
     rewards.py         reward terms (returned separately, never pre-summed)
     env.py             BatchedEnv: N cars, reset/step on arrays, autoreset, observation profiles
@@ -96,10 +97,10 @@ src/sdc/
     menu.py            bottom menu bar and its panels
     editor.py          one-stroke track drawing
     views.py           TrackView, CarView, LidarView, HUD
-assets/
-  cars/<name>/car.png + car.json
-  tracks/*.track.json
-  fonts/               bundled fonts with open licences
+  assets/              shipped inside the package so installs find them
+    cars/<name>/car.png + car.json
+    tracks/*.track.json
+    fonts/             bundled fonts with open licences
 tests/
 docs/
 ```
@@ -165,13 +166,13 @@ The centre line is the source of truth. The grid and distance field are derived 
 
 ### 5.4 Random tracks
 
-`track_gen.py` makes closed tracks from random control points around a circle, smoothed, with random widths, then validated with the same rules as hand drawing. Generated tracks go into a cached pool, so training picks from the pool and never rasterises a track per episode. Training uses generated tracks from the start (section 9.8).
+`track_gen.py` makes closed tracks from the convex hull of random points with their edges pushed in and out, smoothed along the outline, with random widths, then validated with the same rules as hand drawing. Generated tracks go into a cached pool, so training picks from the pool and never rasterises a track per episode. Training uses generated tracks from the start (section 9.8).
 
 ## 6. Car
 
 ### 6.1 Car profile
 
-`assets/cars/<name>/car.json` next to `car.png`:
+`src/sdc/assets/cars/<name>/car.json` next to `car.png`:
 
 ```json
 {

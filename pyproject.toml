@@ -13,6 +13,7 @@ dependencies = [
     "numpy>=1.26",
     "pillow>=10.0",
     "platformdirs>=4.2",
+    "scikit-image>=0.22",
     "scipy>=1.11",
 ]
 
@@ -60,7 +61,12 @@ files = ["src"]
 strict = true
 # numpy arithmetic is often typed as Any; wrapping every expression in casts isn't worth it
 warn_return_any = false
+untyped_calls_exclude = ["skimage"]
 
 [[tool.mypy.overrides]]
 module = ["scipy.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["skimage.*"]
 ignore_missing_imports = true
