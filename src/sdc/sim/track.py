@@ -74,11 +74,17 @@ class TrackProblem:
 
 
 def find_problems(
-    centerline: Array, widths: Array, closed: bool, margin: float = OVERLAP_MARGIN
+    centerline: Array,
+    widths: Array,
+    closed: bool,
+    margin: float = OVERLAP_MARGIN,
+    start: int = 0,
 ) -> list[TrackProblem]:
     """Places where the walls would fold (knot) or run into another part of the track (overlap).
 
     Works on the final, smoothed centre line. Points should be roughly evenly spaced.
+    With `start`, only problems involving points from there on are looked for: the editor
+    checks just the end it is drawing.
     """
     p = geo.as_points(centerline)
     w = np.asarray(widths, dtype=np.float64)
@@ -86,15 +92,21 @@ def find_problems(
 
     # knot: inner wall folds when the bend radius is smaller than half the width
     radius = 1.0 / np.maximum(np.abs(geo.curvature(p, closed)), 1e-9)
-    for i in np.flatnonzero(radius < w / 2):
-        problems.append(TrackProblem(int(i), "knot"))
+    for i in np.flatnonzero(radius[start:] < w[start:] / 2):
+        problems.append(TrackProblem(int(i) + start, "knot"))
 
     # overlap: two points close in space but far apart along the track
     cum = geo.cumulative_length(p, closed)
     length = cum[-1]
     s = cum[: len(p)]
     tree = cKDTree(p)
-    for i, j in sorted(tree.query_pairs(r=float(w.max()) + margin)):
+    reach = float(w.max()) + margin
+    if start:
+        near = tree.query_ball_point(p[start:], r=reach)
+        pairs = sorted({(min(i, j), max(i, j)) for i, js in enumerate(near, start) for j in js})
+    else:
+        pairs = sorted(tree.query_pairs(r=reach))
+    for i, j in pairs:
         clearance = (w[i] + w[j]) / 2 + margin
         if np.linalg.norm(p[i] - p[j]) >= clearance:
             continue

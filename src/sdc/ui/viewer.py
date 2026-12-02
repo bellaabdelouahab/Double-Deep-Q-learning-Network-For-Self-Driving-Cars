@@ -1,9 +1,11 @@
 """Viewer: watch a policy drive, drive yourself, or watch a training run learn.
 
 Mouse: wheel zooms at the cursor, drag pans. Keys: F fit the track, C follow the focused car,
-Tab next car, N next track, P pause, 1-5 menu panels, Esc close the panel or quit. In drive
-mode you drive car 1 with the arrows and Space (handbrake); a policy, if given, drives the others.
-Train > Start training runs a trainer in its own process and shows its cars instead.
+V chase view, Tab next car, N next track, D draw a track, P pause, 1-5 menu panels,
+Esc close the panel or quit. In drive mode you drive car 1 with the arrows and Space
+(handbrake); a policy, if given, drives the others. Train > Start training runs a trainer in its
+own process and shows its cars instead. Drawn tracks are saved to the tracks folder and join the
+ones you can cycle through.
 """
 
 from __future__ import annotations
@@ -20,15 +22,20 @@ from pyglet import shapes
 from pyglet.math import Mat4, Vec3
 
 from sdc.agents.ddqn import DDQN, DDQNSettings
-from sdc.paths import runs_dir
+from sdc.paths import ensure_dir, runs_dir, tracks_dir
+from sdc.settings import SettingsError
+from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
-from sdc.sim.track import Track
+from sdc.sim.rewards import RewardWeights
+from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
 from sdc.training.demos import DemoRecorder
 from sdc.training.trainer import TrainSettings
 from sdc.ui.camera import Camera
-from sdc.ui.drive import Keys, keyboard_controls
+from sdc.ui.draw_tool import DrawTool
+from sdc.ui.drive import Keys, Steering
+from sdc.ui.editor import Stroke
 from sdc.ui.input import InputRouter
 from sdc.ui.menu import BottomMenu
 from sdc.ui.panels import tabs
@@ -42,6 +49,8 @@ WALL = (230, 230, 230, 255)
 BEAM = (80, 220, 255)
 WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
 FOLLOW_ZOOM = 4.0  # zoom used when following starts from further out
+CHASE_VIEW = 15.0  # metres of track the window's height shows when the chase view starts
+NO_LIMIT = 1e6  # seconds: someone driving by hand isn't reset for standing still
 MAX_STEP_TIME = 0.012  # seconds of stepping per tick at "max" speed, so the window stays smooth
 STOP_WAIT = 60.0  # seconds a stopping run gets to save before it's killed
 
@@ -72,6 +81,7 @@ class Viewer(pyglet.window.Window):
         self.env, self.agent, self.tracks, self.human = env, agent, tracks, human
         self.train_settings = train_settings
         self.keys = pyglet.window.key.KeyStateHandler()
+        self.steering = Steering()
         self.push_handlers(self.keys)
         self.last_end = ""
         self.track_index = 0
@@ -86,6 +96,7 @@ class Viewer(pyglet.window.Window):
         self.train_status = ""  # how the last training run ended
         self.hand_cursor = False
         self.demo_status = ""
+        self.draw_status = ""  # how the last drawing ended
         self.stats: dict[str, Any] = {}
         self.obs = env.reset(track=tracks[0])
         self.scene = Scene.from_env(env, np.zeros(env.n))
@@ -102,11 +113,12 @@ class Viewer(pyglet.window.Window):
         self.camera = Camera(self.width, self.height)
         self._build_track()
         self.fit()
+        self.draw_tool = DrawTool(self)
         self.menu = BottomMenu(tabs(self))
         self.hud_label = Label("\n".join(" " * 30 for _ in range(6)))
         self.hud = Box(self.hud_label)
         self.ui_batch = pyglet.graphics.Batch()
-        self.router = InputRouter(self.menu, CameraControls(self), Shortcuts(self))
+        self.router = InputRouter(self.menu, self.draw_tool, CameraControls(self), Shortcuts(self))
         self._layout_ui(rebuild=True)
         pyglet.clock.schedule_interval(self.tick, env.agent_dt)
         pyglet.clock.schedule_interval(self.animate, 1 / 60)
@@ -114,13 +126,77 @@ class Viewer(pyglet.window.Window):
     # --- actions (keys and menu) ---
 
     def next_track(self) -> None:
-        if self.training is not None:
+        self.show_track((self.track_index + 1) % len(self.tracks))
+
+    def show_track(self, index: int) -> None:
+        if self.training is not None or self.draw_tool.active:
             return  # the trainer picks its tracks
-        self.track_index = (self.track_index + 1) % len(self.tracks)
-        self.obs = self.env.reset(track=self.tracks[self.track_index])
+        self.track_index = index
+        self.obs = self.env.reset(track=self.tracks[index])
         self.scene = Scene.from_env(self.env, np.zeros(self.env.n))
         self._build_track()
         self.fit()
+
+    def generate_track(self) -> None:
+        seed = int(time.time() * 1000) % 1_000_000
+        self.tracks.append(TrackPool(1, seed=seed).tracks[0])
+        self.show_track(len(self.tracks) - 1)
+
+    # --- drawing ---
+
+    def start_drawing(self, stroke: Stroke | None = None) -> None:
+        if self.training is not None:
+            self.draw_status = "stop training to draw"
+            return
+        self.menu.close()
+        self.camera.following = False
+        self.draw_tool.start(stroke)
+        self.draw_status = ""
+
+    def continue_drawing(self) -> None:
+        """Carry on from the end of the track on show, if it's open."""
+        try:
+            stroke = Stroke.continue_from(self.scene.track.spec)
+        except ValueError as e:
+            self.draw_status = str(e)
+            return
+        self.start_drawing(stroke)
+
+    def cancel_drawing(self) -> None:
+        self.draw_tool.stop()
+        self.draw_status = "drawing dropped"
+
+    def finish_drawing(self) -> None:
+        """Save the drawing as a track and put the cars on it."""
+        stroke = self.draw_tool.stroke
+        if stroke is None:
+            return
+        name = time.strftime("drawn-%Y%m%d-%H%M%S")
+        try:
+            spec = stroke.to_spec(name)
+            track = Track(spec)
+        except (ValueError, SettingsError) as e:
+            self.draw_status = f"can't use it yet: {e}"[:70]
+            return
+        spec.save(ensure_dir(tracks_dir()) / f"{name}.track.json")
+        self.draw_tool.stop()
+        self.tracks.append(track)
+        self.show_track(len(self.tracks) - 1)
+        kind = "loop" if spec.closed else "open track"
+        self.draw_status = f"saved {kind} {name}, {track.length:.0f} m"
+
+    def set_cars(self, n: int) -> None:
+        """How many cars share the track here. Training uses its own number."""
+        if self.training is not None or n == self.env.n:
+            return
+        old = self.env
+        self.env = BatchedEnv(old.car, old.track, old.settings.replace(cars=n))
+        self.env.set_rewards(
+            RewardWeights(**dict(zip(rewards.TERMS, map(float, old.weights), strict=True)))
+        )
+        self.obs = self.env.reset(track=self.tracks[self.track_index])
+        self.scene = Scene.from_env(self.env, np.zeros(n))
+        self.focus = min(self.focus, n - 1)
 
     def next_car(self) -> None:
         self.focus = (self.focus + 1) % self.scene.n
@@ -149,7 +225,10 @@ class Viewer(pyglet.window.Window):
         self.human = on
         if on:
             self.focus = 0
-            self.follow(True)
+            self.chase(True)
+            # no reset for standing still or taking your time (the env reads these every step)
+            env = self.env
+            env.settings = env.settings.replace(stall_seconds=NO_LIMIT, episode_seconds=NO_LIMIT)
 
     def set_recording(self, on: bool) -> None:
         """Record your drive; turning it off saves it to the demos folder."""
@@ -226,7 +305,18 @@ class Viewer(pyglet.window.Window):
         walls = np.vstack([track.left_wall, track.right_wall])
         self.camera.fit(walls.min(axis=0), walls.max(axis=0))
 
+    def chase(self, on: bool) -> None:
+        """The view behind the focused car, turning with it, as if driving."""
+        cam = self.camera
+        cam.chasing, cam.following = on, False
+        if on:
+            cam.scale = max(cam.scale, self.height / CHASE_VIEW)
+        else:
+            cam.angle = 0.0
+
     def follow(self, on: bool) -> None:
+        if on and self.camera.chasing:
+            self.chase(False)
         self.camera.following = on
         if on and self.camera.zoom < FOLLOW_ZOOM:
             self.camera.zoom_at(FOLLOW_ZOOM / self.camera.zoom, self.width / 2, self.height / 2)
@@ -237,6 +327,7 @@ class Viewer(pyglet.window.Window):
     def animate(self, dt: float) -> None:
         sc, i = self.scene, min(self.focus, self.scene.n - 1)
         self.camera.follow(np.array([sc.x[i], sc.y[i]]), dt)
+        self.camera.chase(np.array([sc.x[i], sc.y[i]]), float(sc.yaw[i]), dt)
 
     def _build_track(self) -> None:
         """The track in world coordinates (metres); the view matrix places it on screen."""
@@ -294,7 +385,7 @@ class Viewer(pyglet.window.Window):
         if self.training is not None:
             self._poll_training()
             return
-        if self.paused:
+        if self.paused or self.draw_tool.active:
             return
         if self.speed:
             for _ in range(self.speed):
@@ -313,7 +404,7 @@ class Viewer(pyglet.window.Window):
         if self.human:
             k, key = self.keys, pyglet.window.key
             pressed = Keys(k[key.LEFT], k[key.RIGHT], k[key.UP], k[key.DOWN], k[key.SPACE])
-            actions[0] = keyboard_controls(pressed)
+            actions[0] = self.steering.controls(pressed, env.agent_dt)
         context = env.context
         out = env.step(actions)
         if self.recorder is not None and self.human:
@@ -386,10 +477,22 @@ class Viewer(pyglet.window.Window):
         if not self.walls or abs(math.log(cam.scale / self.walls_scale)) > 0.1:
             self._build_walls()
         # world layer in metres: screen = scale * world + (half window - center * scale)
-        shift = np.array([self.width, self.height]) / 2 - cam.center * cam.scale
-        self.view = Mat4.from_translation(Vec3(float(shift[0]), float(shift[1]), 0)) @ (
-            Mat4.from_scale(Vec3(cam.scale, cam.scale, 1))
+        half = Vec3(self.width / 2, self.height / 2, 0)
+        centre = Vec3(-float(cam.center[0]), -float(cam.center[1]), 0)
+        self.view = (
+            Mat4.from_translation(half)
+            @ Mat4.from_rotation(cam.angle, Vec3(0, 0, 1))
+            @ Mat4.from_scale(Vec3(cam.scale, cam.scale, 1))
+            @ Mat4.from_translation(centre)
         )
+        if self.draw_tool.active:
+            self.draw_tool.draw()
+            self.view = Mat4()
+            self.label.text = "drawing   " + self.draw_tool.status()
+            self.label.draw()
+            self.menu.update()
+            self.ui_batch.draw()
+            return
         self.static.draw()
         self.view = Mat4()
         self.focus = min(self.focus, self.scene.n - 1)
@@ -428,7 +531,8 @@ class Viewer(pyglet.window.Window):
             sprite.update(
                 x=screen[k, 0],
                 y=screen[k, 1],
-                rotation=90 - math.degrees(sc.yaw[k]),  # the image faces up, sprites turn clockwise
+                # the image faces up and sprites turn clockwise
+                rotation=90 - math.degrees(sc.yaw[k] + self.camera.angle),
                 scale_x=p.width * self.camera.scale / bw,
                 scale_y=p.length * self.camera.scale / bh,
             )
@@ -520,14 +624,27 @@ class Shortcuts:
             key.P: lambda: v.set_paused(not v.paused),
             key.TAB: v.next_car,
             key.N: v.next_track,
+            key.D: v.start_drawing,
             key.F: v.fit,
             key.C: lambda: v.follow(not v.camera.following),
+            key.V: lambda: v.chase(not v.camera.chasing),
             key.ESCAPE: v.close,
         }
         if symbol not in actions:
             return False
         actions[symbol]()
         return True
+
+
+def saved_tracks() -> list[Track]:
+    """Tracks in the tracks folder (drawn ones among them). Unreadable files are skipped."""
+    found = []
+    for path in sorted(tracks_dir().glob("*.track.json")):
+        try:
+            found.append(Track(TrackSpec.load(path)))
+        except (OSError, ValueError, SettingsError) as e:
+            print(f"skipping {path.name}: {e}")
+    return found
 
 
 def watch(
@@ -544,6 +661,7 @@ def watch(
     the whole clip at 10 frames per second, any other file just the last frame."""
     car = Car.builtin()
     tracks = TrackPool(4, seed=seed + 10_000).tracks  # the evaluation tracks
+    tracks += saved_tracks()
     env = BatchedEnv(car, tracks[0], EnvSettings(cars=cars), seed=seed)
     agent = None
     if policy is not None:
@@ -551,7 +669,8 @@ def watch(
         agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
         agent.load_policy(policy)
     viewer = Viewer(env, agent, tracks, human, train_settings)
-    viewer.follow(follow or human)
+    viewer.follow(follow)
+    viewer.chase(human)
     if screenshot is not None:
         frames: list[Image.Image] = []
         gif = screenshot.suffix.lower() == ".gif"
