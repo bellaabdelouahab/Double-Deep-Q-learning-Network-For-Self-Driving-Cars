@@ -99,6 +99,7 @@ class Viewer(pyglet.window.Window):
         self.hand_cursor = False
         self.demo_status = ""
         self.draw_status = ""  # how the last drawing ended
+        self.train_tracks_mode = 0  # see set_train_tracks
         self.stats: dict[str, Any] = {}
         self.obs = env.reset(track=tracks[0])
         self.scene = Scene.from_env(env, np.zeros(env.n))
@@ -246,12 +247,25 @@ class Viewer(pyglet.window.Window):
                 self.demo_status = "nothing recorded"
             self.recorder = None
 
+    def set_train_tracks(self, mode: int) -> None:
+        """0: generated tracks, 1: those plus your saved ones, 2: only your saved ones."""
+        self.train_tracks_mode = mode
+
     def toggle_training(self) -> None:
         if self.training is None:
+            overrides: dict[str, Any] = {}
+            if self.train_tracks_mode:
+                names = [p.name.removesuffix(".track.json") for p in saved_track_files()]
+                if not names:
+                    self.train_status = "no saved tracks yet: draw one in the Track panel"
+                    return
+                overrides["track_files"] = tuple(names)
+                if self.train_tracks_mode == 2:
+                    overrides["train_tracks"] = 0
             self.set_recording(False)
             self.human = False
             folder = runs_dir() / time.strftime("ui-%Y%m%d-%H%M%S")
-            self.training = LocalTraining(folder, self.train_settings, self.speed)
+            self.training = LocalTraining(folder, self.train_settings, self.speed, overrides)
             self.training.pause(self.paused)
             self.stats = {"run": folder.name, "status": "starting"}
             self.train_status = ""
@@ -638,10 +652,14 @@ class Shortcuts:
         return True
 
 
+def saved_track_files() -> list[Path]:
+    return sorted(tracks_dir().glob("*.track.json"))
+
+
 def saved_tracks() -> list[Track]:
     """Tracks in the tracks folder (drawn ones among them). Unreadable files are skipped."""
     found = []
-    for path in sorted(tracks_dir().glob("*.track.json")):
+    for path in saved_track_files():
         try:
             found.append(Track(TrackSpec.load(path)))
         except (OSError, ValueError, SettingsError) as e:

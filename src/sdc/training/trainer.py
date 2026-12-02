@@ -25,6 +25,7 @@ import numpy as np
 
 from sdc.agents.base import Transitions
 from sdc.agents.ddqn import DDQN, DDQNSettings
+from sdc.paths import tracks_dir
 from sdc.settings import Settings, SettingsError
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
@@ -77,16 +78,27 @@ class TrainSettings(Settings):
     log_every: int = 10_000
     keep_replay: bool = True  # include the replay buffer in checkpoints
     demos: tuple[str, ...] = ()  # recorded drives (see training/demos.py) put in replay first
+    # saved tracks (names in the tracks folder, or paths) trained on with the generated ones;
+    # with train_tracks 0, only these
+    track_files: tuple[str, ...] = ()
     env: EnvSettings = field(default_factory=EnvSettings)
     agent: DDQNSettings = field(default_factory=DDQNSettings)
     tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
 
     def validate(self) -> None:
-        if min(self.transitions, self.train_tracks, self.eval_tracks, self.eval_cars) < 1:
-            raise SettingsError("transitions, track counts and eval_cars must be positive")
+        if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
+            raise SettingsError("transitions, eval_tracks and eval_cars must be positive")
+        if self.train_tracks < 0 or self.train_tracks + len(self.track_files) < 1:
+            raise SettingsError("need at least one training track")
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
             raise SettingsError("intervals must be positive")
         self.env.rewards.check_discount(self.agent.gamma)
+
+
+def track_file(name: str) -> Path:
+    """A saved track by its name in the tracks folder, or a path to one."""
+    path = Path(name)
+    return path if path.suffix == ".json" else tracks_dir() / f"{name}.track.json"
 
 
 @dataclass
@@ -153,7 +165,8 @@ class Trainer:
             s.save(saved)
 
         self.car = Car.builtin(s.car)
-        self.pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks)
+        drawn = [Track.load(str(track_file(name))) for name in s.track_files]
+        self.pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn)
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         self.env = BatchedEnv(self.car, self.pool, s.env, seed=s.seed)
         self.agent = DDQN(
