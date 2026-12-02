@@ -24,6 +24,9 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--screenshot", help="save a frame (or a clip, for .gif) and quit")
     view.add_argument("--after", type=float, default=5.0, help="seconds to run before saving")
     view.add_argument("--follow", action="store_true", help="start following the first car")
+    drive = commands.add_parser("drive", help="drive a car yourself (arrows, Space)")
+    drive.add_argument("run", nargs="?", help="a run whose policy drives the other cars")
+    drive.add_argument("--cars", type=int, help="cars on track (default 1, or 4 with a run)")
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
@@ -93,6 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         policy = runs_dir() / args.run / "best.keras" if args.run else None
         shot = Path(args.screenshot) if args.screenshot else None
         watch(policy, cars=args.cars, screenshot=shot, after=args.after, follow=args.follow)
+    elif args.command == "drive":
+        from sdc.paths import runs_dir
+        from sdc.ui.viewer import watch
+
+        policy = runs_dir() / args.run / "best.keras" if args.run else None
+        cars = args.cars or (4 if args.run else 1)
+        watch(policy, cars=cars, human=True)
     elif args.command == "bench":
         bench(args.cars, args.seconds)
     elif args.command in (None, "info"):

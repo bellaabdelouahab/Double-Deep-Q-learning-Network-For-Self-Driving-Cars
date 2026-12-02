@@ -1,7 +1,8 @@
 """Viewer: watch a policy drive. Track, cars, the focused car's LiDAR and a status line.
 
 Mouse: wheel zooms at the cursor, drag pans. Keys: F fit the track, C follow the focused car,
-Tab next car, N next track, space pause, Esc quit.
+Tab next car, N next track, P pause, Esc quit. In drive mode you drive car 1 with the arrows
+and Space (handbrake); a policy, if given, drives the others.
 """
 
 from __future__ import annotations
@@ -17,10 +18,11 @@ from pyglet.math import Mat4, Vec3
 
 from sdc.agents.ddqn import DDQN
 from sdc.sim.car import Car
-from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, EnvSettings
+from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 from sdc.ui.camera import Camera
+from sdc.ui.drive import Keys, keyboard_controls
 
 BACKGROUND = (32, 34, 38, 255)
 ROAD = (70, 72, 78)
@@ -44,9 +46,14 @@ def car_texture(car: Car) -> tuple[pyglet.image.AbstractImage, tuple[float, floa
 
 
 class Viewer(pyglet.window.Window):
-    def __init__(self, env: BatchedEnv, agent: DDQN | None, tracks: list[Track]) -> None:
-        super().__init__(1280, 860, "sdc viewer", resizable=True)
-        self.env, self.agent, self.tracks = env, agent, tracks
+    def __init__(
+        self, env: BatchedEnv, agent: DDQN | None, tracks: list[Track], human: bool = False
+    ) -> None:
+        super().__init__(1280, 860, "sdc drive" if human else "sdc viewer", resizable=True)
+        self.env, self.agent, self.tracks, self.human = env, agent, tracks, human
+        self.keys = pyglet.window.key.KeyStateHandler()
+        self.push_handlers(self.keys)
+        self.last_end = ""
         self.track_index = 0
         self.focus = 0
         self.paused = False
@@ -131,9 +138,16 @@ class Viewer(pyglet.window.Window):
             actions = np.zeros((env.n, 3))
         else:
             actions = DISCRETE_ACTIONS[self.agent.act(self.obs, env.context, deterministic=True)]
+        if self.human:
+            k, key = self.keys, pyglet.window.key
+            pressed = Keys(k[key.LEFT], k[key.RIGHT], k[key.UP], k[key.DOWN], k[key.SPACE])
+            actions[0] = keyboard_controls(pressed)
         out = env.step(actions)
         self.obs = out.obs
         done = out.terminated | out.truncated
+        if done[self.focus]:
+            self.last_end = f"last: {End(int(out.end[self.focus])).name.lower()} "
+            self.last_end += f"after {out.episode_progress[self.focus] / env.track.length:.2f} laps"
         self.laps = np.where(done, 0.0, env.travelled / env.track.length)
 
     def on_draw(self) -> None:
@@ -151,9 +165,10 @@ class Viewer(pyglet.window.Window):
         self._place_cars()
         self.dynamic.draw()
         st = self.env.state
+        who = "you" if self.human and self.focus == 0 else f"car {self.focus + 1}/{self.env.n}"
         self.label.text = (
-            f"car {self.focus + 1}/{self.env.n}   {st.vx[self.focus]:.1f} m/s   "
-            f"laps {self.laps[self.focus]:.2f}   track {self.env.track.spec.id}"
+            f"{who}   {st.vx[self.focus]:.1f} m/s   laps {self.laps[self.focus]:.2f}   "
+            f"track {self.env.track.spec.id}   {self.last_end}"
             + ("   [paused]" if self.paused else "")
         )
         self.label.draw()
@@ -187,7 +202,7 @@ class Viewer(pyglet.window.Window):
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
         key = pyglet.window.key
-        if symbol == key.SPACE:
+        if symbol == key.P:
             self.paused = not self.paused
         elif symbol == key.TAB:
             self.focus = (self.focus + 1) % self.env.n
@@ -231,6 +246,7 @@ def watch(
     screenshot: Path | None = None,
     after: float = 5.0,
     follow: bool = False,
+    human: bool = False,
 ) -> None:
     """Open the viewer. With `screenshot`, record for `after` seconds and close: a .gif gets
     the whole clip at 10 frames per second, any other file just the last frame."""
@@ -241,8 +257,8 @@ def watch(
     if policy is not None:
         agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS))
         agent.load_policy(policy)
-    viewer = Viewer(env, agent, tracks)
-    viewer.follow(follow)
+    viewer = Viewer(env, agent, tracks, human)
+    viewer.follow(follow or human)
     if screenshot is not None:
         frames: list[Image.Image] = []
         gif = screenshot.suffix.lower() == ".gif"
