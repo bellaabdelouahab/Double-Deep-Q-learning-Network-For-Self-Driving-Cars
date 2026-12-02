@@ -200,6 +200,12 @@ class DDQN:
         if joined is not None:
             self.replay.add(*joined)
 
+    def add_demos(self, batch: Transitions) -> None:
+        """Recorded drives, straight into replay as single steps. They aren't experience this
+        run collected, so the transition budget and the exploration schedule ignore them."""
+        discount = np.full(len(batch.action), self.settings.gamma, np.float32)
+        self.replay.add(batch, discount)
+
     def ready(self) -> bool:
         return self.replay.size >= max(self.settings.learning_starts, self.settings.batch_size)
 

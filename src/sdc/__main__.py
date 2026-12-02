@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     view.add_argument("--screenshot", help="save a frame (or a clip, for .gif) and quit")
     view.add_argument("--after", type=float, default=5.0, help="seconds to run before saving")
     view.add_argument("--follow", action="store_true", help="start following the first car")
+    view.add_argument("--train-settings", help="settings file for Train > Start training")
     drive = commands.add_parser("drive", help="drive a car yourself (arrows, Space)")
     drive.add_argument("run", nargs="?", help="a run whose policy drives the other cars")
     drive.add_argument("--cars", type=int, help="cars on track (default 1, or 4 with a run)")
@@ -91,11 +92,20 @@ def main(argv: list[str] | None = None) -> int:
         from pathlib import Path
 
         from sdc.paths import runs_dir
+        from sdc.training.trainer import TrainSettings
         from sdc.ui.viewer import watch
 
         policy = runs_dir() / args.run / "best.keras" if args.run else None
         shot = Path(args.screenshot) if args.screenshot else None
-        watch(policy, cars=args.cars, screenshot=shot, after=args.after, follow=args.follow)
+        trainer_settings = TrainSettings.load(args.train_settings) if args.train_settings else None
+        watch(
+            policy,
+            cars=args.cars,
+            screenshot=shot,
+            after=args.after,
+            follow=args.follow,
+            train_settings=trainer_settings,
+        )
     elif args.command == "drive":
         from sdc.paths import runs_dir
         from sdc.ui.viewer import watch

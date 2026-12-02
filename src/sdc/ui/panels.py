@@ -11,7 +11,18 @@ from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.rewards import RewardWeights
 from sdc.ui.menu import Tab
-from sdc.ui.widgets import DIM, Button, Column, Cycle, Label, Row, Slider, Toggle
+from sdc.ui.widgets import (
+    DIM,
+    WARN,
+    Button,
+    Column,
+    Cycle,
+    Heading,
+    Label,
+    Row,
+    Slider,
+    Toggle,
+)
 
 if TYPE_CHECKING:
     from sdc.ui.viewer import Viewer
@@ -28,10 +39,16 @@ WEIGHT_RANGES = {
 }
 
 
+def sync(toggle: Toggle, value: bool) -> None:
+    """Show a value that can also change from the keyboard."""
+    if toggle.value != value:
+        toggle.value = value
+        toggle.refresh()
+
+
 def track_tab(v: Viewer) -> Tab:
     body = Column(
-        Button("Next track  (N)", v.next_track),
-        Button("Fit the view  (F)", v.fit),
+        Row(Button("Next track  N", v.next_track), Button("Fit view  F", v.fit)),
         Label(f"{len(v.tracks)} evaluation tracks, never seen in training", DIM),
     )
     return Tab("Track", body)
@@ -44,36 +61,49 @@ def car_tab(v: Viewer) -> Tab:
         f"{p.length:.2f} x {p.width:.2f} m, {p.mass:.1f} kg\n"
         f"top speed {p.max_speed:.1f} m/s",
     )
-    focus = Label("", DIM)
+    focus = Label(" " * 24, DIM)
 
     def update() -> None:
-        focus.text = f"watching car {v.focus + 1} of {v.env.n}"
+        focus.text = f"watching car {v.focus + 1} of {v.scene.n}"
 
-    return Tab("Car", Column(info, Button("Next car  (Tab)", v.next_car), focus), update)
+    body = Column(
+        Heading("Profile"),
+        info,
+        Heading("Camera"),
+        Row(Button("Next car  Tab", v.next_car), focus),
+    )
+    return Tab("Car", body, update)
 
 
 def train_tab(v: Viewer) -> Tab:
     def set_speed(i: int) -> None:
-        v.speed = SPEEDS[i]
+        v.set_speed(SPEEDS[i])
 
     def set_scale(i: int) -> None:
         v.set_ui_scale(UI_SCALES[i])
 
-    follow = Toggle("Follow camera  (C)", v.camera.following, v.follow)
-    paused = Toggle("Paused  (P)", v.paused, v.set_paused)
+    start = Button("Start training", v.toggle_training)
+    start.active = True
+    where = Label("runs locally, in its own process" + " " * 12, DIM)
+    follow = Toggle("Follow camera  C", v.camera.following, v.follow)
+    paused = Toggle("Paused  P", v.paused, v.set_paused)
 
     def update() -> None:
-        # these can also change from the keyboard
-        for toggle, value in ((follow, v.camera.following), (paused, v.paused)):
-            if toggle.value != value:
-                toggle.value = value
-                toggle.refresh()
+        sync(follow, v.camera.following)
+        sync(paused, v.paused)
+        caption = "Start training" if v.training is None else "Stop training"
+        if start.text != caption:
+            start.text = caption
+            start.refresh()
+        where.text = v.train_status or "runs locally, in its own process"
 
     body = Column(
-        paused,
-        Cycle("Speed", ["1x", "4x", "max"], SPEEDS.index(v.speed), set_speed),
-        Toggle("Show sensors", v.show_sensors, v.set_sensors),
-        follow,
+        Heading("Training"),
+        start,
+        where,
+        Row(paused, Cycle("Speed", ["1x", "4x", "max"], SPEEDS.index(v.speed), set_speed)),
+        Heading("View"),
+        Row(Toggle("Sensors", v.show_sensors, v.set_sensors), follow),
         Cycle(
             "UI scale", [f"{s:.0%}" for s in UI_SCALES], UI_SCALES.index(v.ui_setting), set_scale
         ),
@@ -83,18 +113,20 @@ def train_tab(v: Viewer) -> Tab:
 
 def rewards_tab(v: Viewer) -> Tab:
     weights = {name: float(w) for name, w in zip(rewards.TERMS, v.env.weights, strict=True)}
-    error = Label("", (240, 140, 110, 255))
+    note_text = "the policy sees these weights, so it drives differently"
+    note = Label(note_text, DIM)
     names = Label("\n".join(rewards.TERMS), DIM)
     values = Label("\n".join(" " * 8 for _ in rewards.TERMS), DIM)
+    step = Heading("Last step, focused car")
 
     def setter(name: str) -> Callable[[float], None]:
         def set_weight(value: float) -> None:
             weights[name] = value
             try:
                 v.env.set_rewards(RewardWeights(**weights))
-                error.text = ""
+                note.text, note.color = note_text, DIM
             except SettingsError as e:
-                error.text = str(e)[:60]
+                note.text, note.color = str(e)[:70], WARN  # shown in place of the note
 
         return set_weight
 
@@ -108,16 +140,30 @@ def rewards_tab(v: Viewer) -> Tab:
         part = v.last_terms * w * rewards.SIGNS / np.abs(w).sum()
         values.text = "\n".join(f"{value:+.4f}" for value in part)
 
-    note = Label("the policy sees these weights", DIM)
-    return Tab("Rewards", Column(*sliders, note, error, Row(names, values)), update)
+    body = Column(Heading("Weights"), *sliders, note, step, Row(names, values))
+    return Tab("Rewards", body, update)
 
 
 def drive_tab(v: Viewer) -> Tab:
+    status = Label(" " * 40, DIM)
+    driving = Toggle("You drive car 1", v.human, v.set_human)
+    recording = Toggle("Record as demonstration", False, v.set_recording)
+
+    def update() -> None:
+        sync(driving, v.human)
+        sync(recording, v.recorder is not None)
+        steps = len(v.recorder) if v.recorder is not None else 0
+        status.text = f"recording: {steps} steps" if v.recorder is not None else v.demo_status
+
     body = Column(
-        Toggle("You drive car 1", v.human, v.set_human),
-        Label("arrows steer and drive\nSpace handbrake", DIM),
+        driving,
+        Heading("Demonstration"),
+        recording,
+        status,
+        Heading("Keys"),
+        Label("arrows  steer and drive\nSpace  handbrake", DIM),
     )
-    return Tab("Drive", body)
+    return Tab("Drive", body, update)
 
 
 def tabs(v: Viewer) -> list[Tab]:
