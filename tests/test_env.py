@@ -97,9 +97,17 @@ def test_combine_scales_by_total_weight():
     assert rewards.combine(terms, w) == pytest.approx([(0.4 - 0.5) / 10, (-0.5 - 8.5) / 10])
 
 
-def test_crash_must_beat_running_out_the_clock():
-    with pytest.raises(SettingsError, match="crash weight"):
-        EnvSettings(episode_seconds=60, rewards=RewardWeights(time=0.01, crash=5))
+def test_stopping_never_beats_crashing():
+    weights = RewardWeights(time=0.01, crash=10)
+    with pytest.raises(SettingsError, match="stopping becomes cheaper"):
+        weights.check_discount(0.995)
+    weights.check_discount(0.999)  # 10 x 0.001 = 0.01
+    RewardWeights().check_discount(0.995)  # the defaults pass
+    # waiting n steps then crashing costs at least as much as crashing now
+    w, gamma = RewardWeights(), 0.995
+    for n in (1, 20, 60, 1000):
+        wait = w.time * (1 - gamma**n) / (1 - gamma) + gamma**n * w.crash
+        assert wait >= w.crash - 1e-9
     with pytest.raises(SettingsError):
         RewardWeights(progress=0, drift=0)
 
@@ -172,7 +180,7 @@ def test_standing_still_stalls(car, ring):
 
 
 def test_time_limit_truncates(car, ring):
-    env = make(car, ring, episode_seconds=1.0, rewards=RewardWeights(time=0.0))
+    env = make(car, ring, episode_seconds=1.0)
     env.reset()
     for _ in range(20):
         out = env.step(np.tile([0.0, 0.3, 0.0], (4, 1)))

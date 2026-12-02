@@ -323,7 +323,7 @@ r = ( w_progress·φ1 + w_speed·φ2 − w_time·φ3 − w_crash·φ4 + w_drift�
 ```
 
 - `w_speed` defaults to 0, because progress already rewards speed along the track. When non-zero it is small: on its own it can pay for zig-zagging or scraping along walls.
-- **The crash penalty always beats stalling.** The settings check enforces `w_crash > w_time · max_episode_steps`, so crashing early can never be cheaper than continuing.
+- **Stopping is never cheaper than crashing.** A stall ends the episode like a crash, but seconds later, and discounting shrinks a later penalty. Waiting n steps and then crashing costs `w_time·(1 − γⁿ)/(1 − γ) + γⁿ·w_crash`, which is at least `w_crash` exactly when `w_time ≥ w_crash·(1 − γ)`. The settings check enforces this; the defaults (crash 10, time 0.05, γ 0.995) sit on the boundary, so parking, idling and crashing all cost the same and only progress beats them. Our first runs used time 0.005 and the agent learned to park (62 of 64 evaluation episodes ended in a stall). Reward-weight sampling in Phase 9 must respect the same bound.
 
 ### 9.2 Drift reward
 

@@ -56,6 +56,7 @@ class TrainSettings(Settings):
             raise SettingsError("transitions, track counts and eval_cars must be positive")
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
             raise SettingsError("intervals must be positive")
+        self.env.rewards.check_discount(self.agent.gamma)
 
 
 @dataclass

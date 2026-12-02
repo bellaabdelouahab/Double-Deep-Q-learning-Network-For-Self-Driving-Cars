@@ -76,7 +76,6 @@ class EnvSettings(Settings):
             raise SettingsError("episode_seconds and stall_seconds must be positive")
         if self.action_delay < 0 or self.observation_delay < 0:
             raise SettingsError("delays can't be negative")
-        self.rewards.check_episode_length(self.max_steps)
 
     @property
     def substeps(self) -> int:
