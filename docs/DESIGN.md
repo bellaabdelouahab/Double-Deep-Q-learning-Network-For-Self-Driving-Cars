@@ -383,6 +383,9 @@ Each algorithm is a single readable file containing its settings, network, repla
 - Hard target copy every 2,000 gradient updates (setting).
 - ε falls linearly from 1.0 to 0.01 over a set number of transitions; evaluation uses ε = 0.001, as in the paper's tuned version. ε exists only in this agent.
 - Huber loss, Adam, gradient clipping.
+- **Reward scale** (default ×10, for learning only): rewards are divided by the total weight, so a step of good driving is worth ~0.015 and the 30 action values sat closer together than the network's noise. Scaling learned ~100k transitions earlier and about doubled the final score.
+- **Averaged policy** (`average_decay` 0.999): acting, evaluation and the saved policy use an exponential moving average of the online weights; the target net still copies the online one. It smooths policy churn (the greedy action flipping between updates) without slowing learning, unlike soft target updates, which learned much worse in our runs.
+- Learning rate 1e-4: 3e-4 collapsed one seed of two.
 - Role: the first agent, to prove the whole pipeline end to end, and a baseline.
 
 **`sac.py`: Soft Actor-Critic (Haarnoja et al., 2018)**

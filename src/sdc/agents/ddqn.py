@@ -27,16 +27,22 @@ import numpy as np
 import tensorflow as tf
 
 from sdc.agents.base import Transitions, WeightSampler, relabel
-from sdc.settings import Settings, SettingsError
+from sdc.settings import Migrations, Settings, SettingsError
 from sdc.sim import rewards
+
+
+def _keep_old_learning(values: dict[str, Any]) -> dict[str, Any]:
+    # schema 2 made reward scaling and averaging the default; older runs learned without them
+    return {"reward_scale": 1.0, "average_decay": 0.0, **values}
 
 
 @dataclass(frozen=True)
 class DDQNSettings(Settings):
-    SCHEMA: ClassVar[int] = 1
+    SCHEMA: ClassVar[int] = 2
+    MIGRATIONS: ClassVar[Migrations] = {1: _keep_old_learning}
 
     gamma: float = 0.995
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4  # 3e-4 collapsed one seed of two in the stability runs
     batch_size: int = 256
     replay_size: int = 1_000_000
     learning_starts: int = 10_000  # transitions before the first update
@@ -46,11 +52,11 @@ class DDQNSettings(Settings):
     # rewards are divided by the total weight, so a step of good driving is worth ~0.015 and
     # the values of the 30 actions differ by far less than the network's noise; scaling them
     # up for learning keeps the greedy action from flipping with every update
-    reward_scale: float = 1.0
+    reward_scale: float = 10.0  # x30 was no better (docs/HANDOFF.md)
     # acting, evaluation and saved policies use an exponential moving average of the online
     # weights when > 0 (per update; 0.999 ~ the last 1,000 updates). The target net still copies
     # the online one, so this smooths the policy's churn without slowing learning.
-    average_decay: float = 0.0
+    average_decay: float = 0.999
     epsilon_start: float = 1.0
     epsilon_end: float = 0.01
     epsilon_transitions: int = 60_000  # linear decay; slower decays learned much later in tests

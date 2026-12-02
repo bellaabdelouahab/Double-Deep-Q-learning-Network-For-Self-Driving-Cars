@@ -32,7 +32,7 @@ experiments so they don't mix with the user's own runs.
 | Phase | State |
 |---|---|
 | 0-2: legacy fixes, foundations, simulator | done |
-| 3: DDQN + trainer | done, but training is unstable (below). **This is the current work.** |
+| 3: DDQN + trainer | done; stable enough (below), churn remains |
 | 4: interface | done: bottom menu, training from the UI, demos, chase camera, steering sliders |
 | 5: track editor | done; 5b (train on drawn tracks) is in the PR that added this file |
 | 6: drift physics + SAC | next, once training is stable (the user's call) |
@@ -40,59 +40,50 @@ experiments so they don't mix with the user's own runs.
 
 ## Current work: stable DDQN training
 
-**Problem.** The evaluation score (laps per 60 s episode on 4 unseen tracks) swings between
-evaluations, e.g. 2.20 -> 0.09 -> 1.46 laps in one run.
+**Decided.** DDQN defaults are now lr 1e-4, `reward_scale` 10 and `average_decay` 0.999
+(settings schema 2; older runs migrate to scale 1 and no averaging, so they resume as they
+learned). Rescored over 128 episodes at 400k transitions, 3 seeds each:
 
-**Measured so far** (400k transitions, `experiments/stability` has the settings):
+| config | final policy (laps) | mean | best policy mean |
+|---|---|---|---|
+| lr 1e-4, no scaling (earlier runs) | 1.1-1.6 | ~1.4 | |
+| scale 10 | 2.16, 3.04, 2.37 | 2.52 | 2.78 |
+| scale 30 | 3.07, 2.82, 2.03 | 2.64 | 2.78 |
+| **scale 10 + average 0.999** | 2.55, 2.98, 3.19 | **2.91** | 2.94 |
 
-| run | change | evaluations every 50k (laps) |
-|---|---|---|
-| v_s0, v_s1 | defaults, lr 3e-4 | best 2.7 (rescored), other seed collapses to 0.01 |
-| lr_s1, lr_s2 | lr 1e-4 | 2.20 -> 0.09 -> 1.46; 1.64 final |
-| soft target, tau 0.001, 3 seeds | lr 1e-4 | best 0.24-0.77: much worse, not merged (branch `phase-3/stability`) |
-| time penalty 0.1, 3 seeds | lr 3e-4 | collapses late |
+- Re-evaluating one policy with other start seeds moves it by about +-0.2 laps, so these gaps
+  are real. x30 is no better than x10 (within seed spread).
+- Averaging gives the best final policy and the best worst seed (2.55), and in two seeds of
+  three the final policy was also the best one. It does **not** remove mid-run dips in the
+  16-episode evaluations (one seed went 3.61 -> 2.19 -> 1.65 -> 3.25), so `best.keras`, chosen by
+  evaluation, is still the policy to use.
+- Runs from this round (Python 3.12, VPS) are in `experiments/stability` (`scale10`, `scale30`,
+  `avg10`); `rescore.py` uses the averaged weights when a checkpoint has them.
 
-- **The score's own noise is small.** Re-evaluating one saved policy with different start
-  seeds moves it by about +-0.2 laps, so the swings are real changes in the policy (policy
-  churn), not measurement luck.
-- **Likely cause: reward scale.** `rewards.combine` divides by the total weight (~11), so a
-  step of good driving is worth ~0.015 and a crash -0.9. The 30 action values differ by far
-  less than the network's noise, so the greedy action flips with each update. Training logs
-  show mean Q ~0.01 and loss ~0.0004.
-- **Reward scaling works.** `reward_scale` (branch `phase-3/stable-training`, not merged)
-  multiplies rewards for learning only. Results at x10 (lr 1e-4) to 400k, evaluations every
-  50k from 200k to 400k (laps):
+**Why it still churns.** DDQN acts by argmax over 30 values; every update moves all of them a
+little, so near-ties flip (policy churn, Schaul et al. 2022). With drift off, the 15 handbrake
+actions mostly duplicate braking, which makes near-ties common. One wrong action is a crash
+that ends the episode, so small changes show up as big swings in laps. More tuning of DDQN has
+little left to give; SAC (continuous actions, no argmax) is the planned main driver anyway.
 
-  | run | 200k | 250k | 300k | 350k | 400k | final crash rate |
-  |---|---|---|---|---|---|---|
-  | scale10_s0 | 1.35 | 0.66 | 2.38 | 1.36 | 3.02 | 6% |
-  | scale10_s2 | 2.20 | 2.35 | 3.24 | 2.92 | 2.94 | 25% |
-  | lr_s0 (baseline, no scaling) | 2.11 | 0.00 | 0.62 | 1.16 | 1.11 | 94% |
-
-  Scaling roughly doubles the final score (about 3.0 laps against 1.1-1.6 for every baseline)
-  and learns about 100k transitions earlier. Seed 0 still dips mid-run, so it isn't fully
-  stable yet.
+**Speed.** Before learning starts a run collects ~3,500 transitions/s; with learning it's
+~240/s on the VPS (3 runs at once). An update of batch 256 costs ~15 ms of real maths on one
+ARM core, not call overhead: running a step's updates in one graph call (now the default) gave
+~15%, and XLA nothing. A GPU should therefore give roughly 8-10x until the CPU simulation is
+the limit. Beyond that needs the simulation on the GPU too (JAX), a design decision for Phase 6.
 
 **Next steps**
 
-1. Rerun `scale10_s1` (it died at start-up from memory pressure). On a 4-core machine run at
-   most 3 jobs at once; each takes ~2-3 GB of RAM.
-2. Try `reward_scale` 30.
-3. Try an exponential moving average of the online weights, for acting and evaluation only, to
-   remove the remaining dips. It smooths churn without slowing the targets, unlike the soft
-   target that failed.
-4. Rescore the candidates' best and final policies over 128 episodes
-   (`uv run python experiments/stability/rescore.py $SDC_DATA_DIR/runs RUN ...`) and judge on
-   the final 128-episode score and how much the last few evaluations move, across seeds.
-5. Make the winner the default (with lr 1e-4) and merge `phase-3/stable-training`.
-6. Still unstable after that? Not tried yet: fewer actions (the 15 handbrake actions mostly
-   duplicate braking in the grip model); more evaluation episodes (`eval_cars` 8).
+1. Optional, cheap: drop the handbrake actions while drift is off (30 -> 15) and compare.
+2. Try a Kaggle/Colab GPU run with the current code to confirm the update speed-up.
+3. Phase 6 (drift physics + SAC), the user's call; decide there whether SAC and the
+   simulation are written in JAX.
 
 ## Branches
 
 - `main`: everything merged and green.
-- `phase-3/stable-training`: `reward_scale` + experiment settings + `rescore.py`. Merge once the
-  experiment decides it.
+- `phase-3/stable-training`: reward scaling, averaged policy, one-call updates, the new
+  defaults and the experiment settings. Ready to merge.
 - `phase-3/stability`: soft target updates. Kept as a record only.
 
 ## Things that bite

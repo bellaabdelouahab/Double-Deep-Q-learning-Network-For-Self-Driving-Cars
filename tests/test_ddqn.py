@@ -90,6 +90,8 @@ def test_ddqn_learns_discounted_values_on_a_chain():
         learning_rate=3e-3,
         target_update=50,
         n_step=1,
+        reward_scale=1.0,  # so the values are the plain discounted rewards
+        average_decay=0.0,
     )
     agent = DDQN(obs_size=3, context_size=5, actions=2, settings=s, seed=0)
     chain_world(agent, episodes=300)
@@ -154,7 +156,7 @@ def test_state_and_policy_round_trip(tmp_path):
 
     viewer = DDQN(2, 5, 3, s, seed=2)
     viewer.load_policy(tmp_path / "policy.keras")
-    assert np.allclose(agent.online(x), viewer.online(x))
+    assert np.allclose(agent.policy(x), viewer.policy(x))
 
     # the next update is the same too, rng included
     assert agent.update(fixed) == pytest.approx(other.update(fixed))
@@ -185,6 +187,16 @@ def test_settings_are_checked():
         DDQNSettings(reward_scale=0.0)
     with pytest.raises(SettingsError):
         DDQNSettings(average_decay=1.0)
+
+
+def test_old_settings_keep_learning_without_scaling_or_averaging():
+    old = DDQNSettings().to_dict()
+    old["schema"] = 1
+    del old["reward_scale"], old["average_decay"]
+    loaded = DDQNSettings.from_dict(old)
+    assert (loaded.reward_scale, loaded.average_decay) == (1.0, 0.0)
+    old["reward_scale"] = 10.0  # the stability experiments set it under schema 1
+    assert DDQNSettings.from_dict(old).reward_scale == 10.0
 
 
 def test_average_trails_the_online_weights_and_is_what_acts(tmp_path):
