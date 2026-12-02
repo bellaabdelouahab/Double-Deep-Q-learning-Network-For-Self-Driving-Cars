@@ -200,15 +200,27 @@ def drive_tab(v: Viewer) -> Tab:
     status = Label(" " * 40, DIM)
     driving = Toggle("You drive car 1", v.human, v.set_human)
     recording = Toggle("Record as demonstration", False, v.set_recording)
+    chase = Toggle("Chase camera  V", v.camera.chasing, v.chase)
+    st = v.steering
+
+    def set_sensitivity(value: float) -> None:
+        st.sensitivity = value
+
+    def set_steer_speed(value: float) -> None:
+        st.speed = value
 
     def update() -> None:
         sync(driving, v.human)
+        sync(chase, v.camera.chasing)
         sync(recording, v.recorder is not None)
         steps = len(v.recorder) if v.recorder is not None else 0
         status.text = f"recording: {steps} steps" if v.recorder is not None else v.demo_status
 
     body = Column(
-        driving,
+        Row(driving, chase),
+        Heading("Steering"),
+        Slider("Sensitivity", 0.2, 1.0, st.sensitivity, set_sensitivity, "{:.0%}", 0.05),
+        Slider("Turn speed", 0.5, 6.0, st.speed, set_steer_speed, "{:.1f}/s", 0.5),
         Heading("Demonstration"),
         recording,
         status,

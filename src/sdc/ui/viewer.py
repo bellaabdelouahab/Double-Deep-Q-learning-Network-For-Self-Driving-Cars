@@ -1,10 +1,11 @@
 """Viewer: watch a policy drive, drive yourself, or watch a training run learn.
 
 Mouse: wheel zooms at the cursor, drag pans. Keys: F fit the track, C follow the focused car,
-Tab next car, N next track, D draw a track, P pause, 1-5 menu panels, Esc close the panel or
-quit. In drive mode you drive car 1 with the arrows and Space (handbrake); a policy, if given,
-drives the others. Train > Start training runs a trainer in its own process and shows its cars
-instead. Drawn tracks are saved to the tracks folder and join the ones you can cycle through.
+V chase view, Tab next car, N next track, D draw a track, P pause, 1-5 menu panels,
+Esc close the panel or quit. In drive mode you drive car 1 with the arrows and Space
+(handbrake); a policy, if given, drives the others. Train > Start training runs a trainer in its
+own process and shows its cars instead. Drawn tracks are saved to the tracks folder and join the
+ones you can cycle through.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from sdc.training.demos import DemoRecorder
 from sdc.training.trainer import TrainSettings
 from sdc.ui.camera import Camera
 from sdc.ui.draw_tool import DrawTool
-from sdc.ui.drive import Keys, keyboard_controls
+from sdc.ui.drive import Keys, Steering
 from sdc.ui.editor import Stroke
 from sdc.ui.input import InputRouter
 from sdc.ui.menu import BottomMenu
@@ -48,6 +49,8 @@ WALL = (230, 230, 230, 255)
 BEAM = (80, 220, 255)
 WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
 FOLLOW_ZOOM = 4.0  # zoom used when following starts from further out
+CHASE_VIEW = 15.0  # metres of track the window's height shows when the chase view starts
+NO_LIMIT = 1e6  # seconds: someone driving by hand isn't reset for standing still
 MAX_STEP_TIME = 0.012  # seconds of stepping per tick at "max" speed, so the window stays smooth
 STOP_WAIT = 60.0  # seconds a stopping run gets to save before it's killed
 
@@ -78,6 +81,7 @@ class Viewer(pyglet.window.Window):
         self.env, self.agent, self.tracks, self.human = env, agent, tracks, human
         self.train_settings = train_settings
         self.keys = pyglet.window.key.KeyStateHandler()
+        self.steering = Steering()
         self.push_handlers(self.keys)
         self.last_end = ""
         self.track_index = 0
@@ -221,7 +225,10 @@ class Viewer(pyglet.window.Window):
         self.human = on
         if on:
             self.focus = 0
-            self.follow(True)
+            self.chase(True)
+            # no reset for standing still or taking your time (the env reads these every step)
+            env = self.env
+            env.settings = env.settings.replace(stall_seconds=NO_LIMIT, episode_seconds=NO_LIMIT)
 
     def set_recording(self, on: bool) -> None:
         """Record your drive; turning it off saves it to the demos folder."""
@@ -298,7 +305,18 @@ class Viewer(pyglet.window.Window):
         walls = np.vstack([track.left_wall, track.right_wall])
         self.camera.fit(walls.min(axis=0), walls.max(axis=0))
 
+    def chase(self, on: bool) -> None:
+        """The view behind the focused car, turning with it, as if driving."""
+        cam = self.camera
+        cam.chasing, cam.following = on, False
+        if on:
+            cam.scale = max(cam.scale, self.height / CHASE_VIEW)
+        else:
+            cam.angle = 0.0
+
     def follow(self, on: bool) -> None:
+        if on and self.camera.chasing:
+            self.chase(False)
         self.camera.following = on
         if on and self.camera.zoom < FOLLOW_ZOOM:
             self.camera.zoom_at(FOLLOW_ZOOM / self.camera.zoom, self.width / 2, self.height / 2)
@@ -309,6 +327,7 @@ class Viewer(pyglet.window.Window):
     def animate(self, dt: float) -> None:
         sc, i = self.scene, min(self.focus, self.scene.n - 1)
         self.camera.follow(np.array([sc.x[i], sc.y[i]]), dt)
+        self.camera.chase(np.array([sc.x[i], sc.y[i]]), float(sc.yaw[i]), dt)
 
     def _build_track(self) -> None:
         """The track in world coordinates (metres); the view matrix places it on screen."""
@@ -385,7 +404,7 @@ class Viewer(pyglet.window.Window):
         if self.human:
             k, key = self.keys, pyglet.window.key
             pressed = Keys(k[key.LEFT], k[key.RIGHT], k[key.UP], k[key.DOWN], k[key.SPACE])
-            actions[0] = keyboard_controls(pressed)
+            actions[0] = self.steering.controls(pressed, env.agent_dt)
         context = env.context
         out = env.step(actions)
         if self.recorder is not None and self.human:
@@ -458,9 +477,13 @@ class Viewer(pyglet.window.Window):
         if not self.walls or abs(math.log(cam.scale / self.walls_scale)) > 0.1:
             self._build_walls()
         # world layer in metres: screen = scale * world + (half window - center * scale)
-        shift = np.array([self.width, self.height]) / 2 - cam.center * cam.scale
-        self.view = Mat4.from_translation(Vec3(float(shift[0]), float(shift[1]), 0)) @ (
-            Mat4.from_scale(Vec3(cam.scale, cam.scale, 1))
+        half = Vec3(self.width / 2, self.height / 2, 0)
+        centre = Vec3(-float(cam.center[0]), -float(cam.center[1]), 0)
+        self.view = (
+            Mat4.from_translation(half)
+            @ Mat4.from_rotation(cam.angle, Vec3(0, 0, 1))
+            @ Mat4.from_scale(Vec3(cam.scale, cam.scale, 1))
+            @ Mat4.from_translation(centre)
         )
         if self.draw_tool.active:
             self.draw_tool.draw()
@@ -508,7 +531,8 @@ class Viewer(pyglet.window.Window):
             sprite.update(
                 x=screen[k, 0],
                 y=screen[k, 1],
-                rotation=90 - math.degrees(sc.yaw[k]),  # the image faces up, sprites turn clockwise
+                # the image faces up and sprites turn clockwise
+                rotation=90 - math.degrees(sc.yaw[k] + self.camera.angle),
                 scale_x=p.width * self.camera.scale / bw,
                 scale_y=p.length * self.camera.scale / bh,
             )
@@ -603,6 +627,7 @@ class Shortcuts:
             key.D: v.start_drawing,
             key.F: v.fit,
             key.C: lambda: v.follow(not v.camera.following),
+            key.V: lambda: v.chase(not v.camera.chasing),
             key.ESCAPE: v.close,
         }
         if symbol not in actions:
@@ -644,7 +669,8 @@ def watch(
         agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
         agent.load_policy(policy)
     viewer = Viewer(env, agent, tracks, human, train_settings)
-    viewer.follow(follow or human)
+    viewer.follow(follow)
+    viewer.chase(human)
     if screenshot is not None:
         frames: list[Image.Image] = []
         gif = screenshot.suffix.lower() == ".gif"

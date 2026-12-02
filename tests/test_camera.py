@@ -77,3 +77,19 @@ def test_zoom_while_following_keeps_the_car_centred():
     cam.center = np.array([5.0, 2.0])
     cam.zoom_at(4.0, 10, 10)
     assert cam.center == pytest.approx([5.0, 2.0])
+
+
+def test_a_turned_camera_round_trips_and_chases_from_behind():
+    import math
+
+    cam = Camera(800, 600)
+    cam.scale, cam.angle = 10.0, 0.7
+    p = np.array([[3.0, -2.0], [10.0, 5.0]])
+    assert np.allclose(cam.to_world(cam.to_screen(p)), p)
+    cam.chasing = True
+    for _ in range(100):  # a car at (5, 5) heading west
+        cam.chase([5.0, 5.0], math.pi, 0.05)
+    car = cam.to_screen([5.0, 5.0])
+    nose = cam.to_screen([4.0, 5.0])  # a metre ahead of it
+    assert car[1] < 300 and abs(car[0] - 400) < 1  # below the middle, centred
+    assert nose[1] > car[1] and abs(nose[0] - car[0]) < 1e-6  # driving up the screen

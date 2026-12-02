@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from sdc.sim.car import Car
 from sdc.sim.env import BatchedEnv, EnvSettings
@@ -25,3 +26,16 @@ def test_driving_with_keys_moves_and_turns_the_car():
         env.step(keyboard_controls(Keys(up=True, left=True))[None])
     assert env.state.vx[0] > 1.0
     assert np.sin(env.state.yaw[0] - yaw) > 0  # turned left
+
+
+def test_steering_turns_gradually_and_centres():
+    from sdc.ui.drive import Steering
+
+    s = Steering(sensitivity=0.5, speed=2.0)
+    left = Keys(left=True)
+    assert s.controls(left, 0.1)[0] == pytest.approx(0.2)  # 2 lock/s for 0.1 s
+    for _ in range(10):
+        s.controls(left, 0.1)
+    assert s.angle == pytest.approx(0.5)  # capped by the sensitivity
+    s.controls(Keys(), 0.1)
+    assert s.angle == pytest.approx(0.1)  # back towards centre twice as fast
