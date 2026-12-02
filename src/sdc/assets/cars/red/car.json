@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "red",
+  "image": "car.png",
+  "image_forward": "up",
+  "length": 0.55,
+  "width": 0.30
+}
