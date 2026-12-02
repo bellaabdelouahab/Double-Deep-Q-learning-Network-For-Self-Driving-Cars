@@ -23,7 +23,9 @@ def circle(radius, n=400, turns=1.0, start=0.0):
 
 def test_a_drawn_circle_closes_into_a_valid_track():
     s = Stroke(width=2.0)
-    assert draw(s, circle(10, turns=0.97)) == 0  # close() bridges the last gap
+    ring = circle(10, turns=1.0)
+    assert draw(s, ring) == 0  # coming back round to the start is not a collision
+    assert s.near_start(*ring[-1])
     assert s.close() and s.closed
     spec = s.to_spec("ring")
     track = Track(spec)

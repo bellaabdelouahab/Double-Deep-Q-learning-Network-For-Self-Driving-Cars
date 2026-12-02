@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from sdc import geometry as geo
-from sdc.sim.track import MIN_WIDTH, TrackProblem, TrackSpec, find_problems
+from sdc.sim.track import MIN_WIDTH, OVERLAP_MARGIN, TrackProblem, TrackSpec, find_problems
 
 SPACING = 0.25  # metres between centre-line points, as generated tracks
 CONTROL = 0.6  # metres between control points the mouse leaves
@@ -55,6 +55,10 @@ class Stroke:
         if self.closed:
             return False
         p = (float(x), float(y))
+        if self.near_start(*p):
+            # back at the start: nothing more to draw, close() joins it
+            self.cursor, self.problems = None, []
+            return True
         if self.controls:
             last = np.array(self.controls[-1])
             gap = float(np.hypot(*(np.array(p) - last)))
@@ -69,7 +73,13 @@ class Stroke:
         controls = self.controls + [(float(a), float(b)) for a, b in new]
         widths = self.widths + [self.width] * len(new)
         curve = smooth(controls, widths, closed=False)
-        problems = find_problems(curve.points, curve.widths, closed=False) if curve else []
+        problems = []
+        if curve is not None:
+            # only the end can have changed: the new points plus the spline's reach back
+            along = geo.cumulative_length(curve.points, closed=False)
+            changed = along[-1] - (len(new) + 3) * CONTROL
+            start = int(np.searchsorted(along, max(changed, 0.0)))
+            problems = find_problems(curve.points, curve.widths, closed=False, start=start)
         if problems:
             self.cursor, self.problems = p, problems
             return False
@@ -96,9 +106,10 @@ class Stroke:
         return geo.total_length(np.array(tail), closed=False) if len(tail) > 1 else 0.0
 
     def near_start(self, x: float, y: float) -> bool:
-        if len(self.controls) < 3:
+        """Close enough to the start to join it, after a loop long enough to drive."""
+        if len(self.controls) < 3 or self.length_since(0) < MIN_CLOSED_LENGTH:
             return False
-        snap = max(self.widths[0], 1.0)
+        snap = self.widths[0] + OVERLAP_MARGIN + CONTROL  # before the walls would touch
         return bool(np.hypot(x - self.controls[0][0], y - self.controls[0][1]) < snap)
 
     def close(self) -> bool:
@@ -109,11 +120,15 @@ class Stroke:
         if self.near_start(*controls[-1]):
             controls.pop()  # the last point sits on the start; the loop joins there
         widths = self.widths[: len(controls)]
-        # bridge the gap back to the start at control spacing, or the spline loops there
-        last, first = np.array(controls[-1]), np.array(controls[0])
-        steps = math.ceil(float(np.hypot(*(first - last))) / CONTROL)
+        # bridge the gap at control spacing (or the spline loops there), along a curve that
+        # leaves the end and meets the start in their own directions, so the join has no kink
+        ctrl = np.array(controls)
+        last, first = ctrl[-1], ctrl[0]
+        gap = float(np.hypot(*(first - last)))
+        steps = math.ceil(gap / CONTROL)
+        out_dir, in_dir = unit(ctrl[-1] - ctrl[-2]), unit(ctrl[1] - ctrl[0])
         for k in range(1, steps):
-            a, b = last + (first - last) * k / steps
+            a, b = hermite(last, out_dir * gap, first, in_dir * gap, k / steps)
             controls.append((float(a), float(b)))
             widths.append(widths[-1])
         curve = smooth(controls, widths, closed=True)
@@ -184,6 +199,21 @@ class Stroke:
         stroke.widths = [float(spec.width[i]) for i in idx]
         stroke.checkpoints = [0, len(stroke.controls)]
         return stroke
+
+
+def unit(v: np.ndarray) -> np.ndarray:
+    return v / max(float(np.hypot(*v)), 1e-9)
+
+
+def hermite(p0: np.ndarray, m0: np.ndarray, p1: np.ndarray, m1: np.ndarray, t: float) -> np.ndarray:
+    """Cubic from p0 to p1 leaving along m0 and arriving along m1."""
+    t2, t3 = t * t, t * t * t
+    return (
+        (2 * t3 - 3 * t2 + 1) * p0
+        + (t3 - 2 * t2 + t) * m0
+        + (-2 * t3 + 3 * t2) * p1
+        + (t3 - t2) * m1
+    )
 
 
 def smooth(controls: list[tuple[float, float]], widths: list[float], closed: bool) -> Curve | None:

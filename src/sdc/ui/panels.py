@@ -10,6 +10,7 @@ import numpy as np
 from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.rewards import RewardWeights
+from sdc.ui.editor import WIDTH_RANGE
 from sdc.ui.menu import Tab
 from sdc.ui.widgets import (
     DIM,
@@ -27,6 +28,7 @@ from sdc.ui.widgets import (
 if TYPE_CHECKING:
     from sdc.ui.viewer import Viewer
 
+CAR_COUNTS = (1, 2, 4, 8, 16)
 SPEEDS = (1, 4, 0)  # 0 = as fast as it goes
 UI_SCALES = (0.75, 1.0, 1.25, 1.5, 2.0)
 # slider ranges per weight: (max, display format)
@@ -47,11 +49,49 @@ def sync(toggle: Toggle, value: bool) -> None:
 
 
 def track_tab(v: Viewer) -> Tab:
+    evaluation = len(v.tracks)
+    shown = Label(" " * 44, DIM)
+    status = Label(" " * 44, DIM)
+    tool = v.draw_tool
+
+    def stroke_do(action: str) -> Callable[[], None]:
+        def run() -> None:
+            if tool.stroke is not None:
+                getattr(tool.stroke, action)()
+
+        return run
+
+    width = Slider("Width  Shift+wheel", *WIDTH_RANGE, tool.width, tool.set_width, "{:.1f} m", 0.1)
+
+    def update() -> None:
+        track = v.scene.track
+        kind = "loop" if track.closed else "open"
+        where = f"{v.track_index + 1} of {len(v.tracks)}"
+        shown.text = f"{track.spec.id}: {kind}, {track.length:.0f} m   ({where})"
+        if width.value != tool.width:  # Shift+wheel changes it too
+            width.value = tool.width
+            width.refresh()
+        status.text = tool.status() or v.draw_status or "hold the left button and draw"
+
     body = Column(
+        Heading("Tracks"),
         Row(Button("Next track  N", v.next_track), Button("Fit view  F", v.fit)),
-        Label(f"{len(v.tracks)} evaluation tracks, never seen in training", DIM),
+        Button("Generate a random track", v.generate_track),
+        shown,
+        Label(f"the first {min(evaluation, 4)} are evaluation tracks, never trained on", DIM),
+        Heading("Draw"),
+        Row(
+            Button("Draw new  D", v.start_drawing), Button("Continue this one", v.continue_drawing)
+        ),
+        Row(
+            Button("Undo", stroke_do("undo")),
+            Button("Redo", stroke_do("redo")),
+            Button("Finish  Enter", v.finish_drawing),
+        ),
+        width,
+        status,
     )
-    return Tab("Track", body)
+    return Tab("Track", body, update)
 
 
 def car_tab(v: Viewer) -> Tab:
@@ -66,9 +106,16 @@ def car_tab(v: Viewer) -> Tab:
     def update() -> None:
         focus.text = f"watching car {v.focus + 1} of {v.scene.n}"
 
+    def set_cars(i: int) -> None:
+        v.set_cars(CAR_COUNTS[i])
+
+    shown = v.env.n if v.env.n in CAR_COUNTS else CAR_COUNTS[-1]
     body = Column(
         Heading("Profile"),
         info,
+        Heading("On the track"),
+        Cycle("Cars", [str(n) for n in CAR_COUNTS], CAR_COUNTS.index(shown), set_cars),
+        Label("each car starts somewhere else on the track", DIM),
         Heading("Camera"),
         Row(Button("Next car  Tab", v.next_car), focus),
     )
