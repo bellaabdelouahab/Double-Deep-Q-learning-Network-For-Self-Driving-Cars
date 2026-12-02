@@ -25,7 +25,7 @@ from numba import njit
 from sdc.geometry import Array
 from sdc.sim.car import CarParams
 
-ROLLING_DRAG = 0.4  # 1/s, slows a coasting car
+ROLLING_DRAG = 0.15  # 1/s, slows a coasting car
 GRAVITY = 9.81
 STOP_SPEED = 0.05  # m/s, below this a braking car is treated as stopped
 
@@ -94,7 +94,10 @@ def accel_along_path(
     max_brake: float,
     drag: float,
 ) -> float:
-    """Acceleration along the direction of travel, before the stop/limit clamps."""
+    """Acceleration along the direction of travel, before the stop/limit clamps.
+
+    The motor's push falls linearly with speed, like a DC motor's, and is sized so full
+    throttle balances the drag exactly at `max_speed`: the top speed is the real one."""
     throttle = min(max(throttle, -1.0), 1.0)
     accel = 0.0
     if throttle > 0:
@@ -102,17 +105,26 @@ def accel_along_path(
         if speed < -STOP_SPEED:
             accel = throttle * max_brake
         else:
-            accel = throttle * max_accel * (1 - speed / max_speed)
+            free = _free_speed(max_speed, max_accel, drag)
+            accel = throttle * max_accel * (1 - speed / free)
     elif throttle < 0:
         # brake while rolling forward, otherwise reverse
         if speed > STOP_SPEED:
             accel = throttle * max_brake
         else:
-            accel = throttle * max_accel * (1 - abs(speed) / max_reverse_speed)
+            free = _free_speed(max_reverse_speed, max_accel, drag)
+            accel = throttle * max_accel * (1 - abs(speed) / free)
     # in the grip model the handbrake is just a rear brake
     direction = (speed > 0) - (speed < 0)
     accel -= direction * min(max(handbrake, 0.0), 1.0) * 0.5 * max_brake
     return accel - ROLLING_DRAG * speed - drag * speed * abs(speed)
+
+
+@njit(cache=True)
+def _free_speed(top: float, max_accel: float, drag: float) -> float:
+    """Speed at which the motor stops pushing, so that it still beats the drag up to `top`."""
+    resist = ROLLING_DRAG * top + drag * top * top
+    return top / (1 - min(resist / max_accel, 0.9))
 
 
 @njit(cache=True)
@@ -266,7 +278,7 @@ def _drift(
             p[i, 18],
             p[i, 19],
         )
-        width, sensitivity = p[i, 20], p[i, 21]
+        width, sensitivity, drive_front = p[i, 20], p[i, 21], p[i, 22]
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
         steer[i] += min(max(target - steer[i], -step), step)
@@ -310,7 +322,7 @@ def _drift(
             load_f = max(mass * GRAVITY * lr / wheelbase - shift, 0.1 * mass * GRAVITY)
             load_r = max(static_r + shift, 0.1 * mass * GRAVITY)
             if force >= 0:
-                fx_f, fx_r = 0.0, force
+                fx_f, fx_r = force * drive_front, force * (1 - drive_front)
             else:
                 fx_f, fx_r = force * load_f / (load_f + load_r), force * load_r / (load_f + load_r)
             # sideways, the outer tyre of each axle takes load from the inner one
@@ -387,6 +399,7 @@ def drift_params(p: CarParams, blend_speed: float) -> np.ndarray:
             p.relaxation,
             p.width,
             p.load_sensitivity,
+            p.drive_front,
         ]
     )
 

@@ -61,6 +61,7 @@ class CarProfile(Settings):
     drag: float = 0.02  # air drag, 1/m: deceleration = drag x speed²
     motor_lag: float = 0.06  # s, how fast the motor follows the throttle
     handbrake: float = 1.5  # full handbrake, as a multiple of the rear tyres' grip
+    drive_front: float = 0.0  # share of the drive on the front wheels: 0 rear, 0.5 4WD
     tyre: Tyre = field(default_factory=Tyre)
     footprint: list[tuple[float, float]] | None = None  # metres, car frame; null = from image
     footprint_alpha: float = 0.5  # pixels more opaque than this count as car
@@ -73,6 +74,8 @@ class CarProfile(Settings):
             raise SettingsError(f"car '{self.id}': wheelbase must be in (0, length]")
         if not 0 < self.max_steer_deg < 60:
             raise SettingsError(f"car '{self.id}': max_steer_deg must be in (0, 60)")
+        if not 0 <= self.drive_front <= 1:
+            raise SettingsError(f"car '{self.id}': drive_front must be in [0, 1]")
         if self.drag < 0 or self.motor_lag < 0 or self.handbrake <= 0:
             raise SettingsError(f"car '{self.id}': drag, motor_lag >= 0 and handbrake > 0")
         if self.cg_height is not None and self.cg_height <= 0:
@@ -114,6 +117,7 @@ class CarProfile(Settings):
             handbrake=self.handbrake,
             relaxation=self.tyre.relaxation,
             load_sensitivity=self.tyre.load_sensitivity,
+            drive_front=self.drive_front,
         )
 
 
@@ -143,6 +147,7 @@ class CarParams:
     handbrake: float = 1.5
     relaxation: float = 0.0
     load_sensitivity: float = 0.0
+    drive_front: float = 0.0
 
 
 @dataclass

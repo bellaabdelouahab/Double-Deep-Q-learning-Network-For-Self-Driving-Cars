@@ -67,13 +67,15 @@ def test_per_car_parameters_match_separate_cars():
         st.vx[:] = 4.0
     controls = Controls(np.array([0.8, 0.8]), np.array([1.0, 1.0]), np.zeros(2))
     one = Controls(np.array([0.8]), np.array([1.0]), np.zeros(1))
+    peak = np.zeros(2)
     for _ in range(200):
         step_drift(both, controls, np.vstack([packed, slippery]), 0.005)
         step_drift(alone[0], one, packed, 0.005)
         step_drift(alone[1], one, slippery, 0.005)
+        peak = np.maximum(peak, np.abs(both.vy))
     assert both.yaw[0] == pytest.approx(alone[0].yaw[0])
     assert both.yaw[1] == pytest.approx(alone[1].yaw[0])
-    assert abs(both.yaw_rate[1]) < 0.7 * abs(both.yaw_rate[0])  # less grip turns less
+    assert peak[1] > 2 * peak[0]  # less grip slides more
 
 
 def test_each_car_waits_its_own_delay():

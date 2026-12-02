@@ -199,7 +199,7 @@ def test_open_track_finishes():
         if out.terminated[0]:
             break
     assert out.end[0] == End.FINISHED
-    assert out.episode_progress[0] == pytest.approx(6.0 - 2 * 0.9, abs=0.15)
+    assert out.episode_progress[0] == pytest.approx(6.0 - 2 * 0.9, abs=0.3)  # a step's travel
 
 
 def test_same_seed_same_episode(car, pool):
@@ -301,7 +301,7 @@ def test_drift_mode_pays_for_a_slide(car, ring):
     env.reset()
     paid = 0.0
     for k in range(60):
-        action = [[0.0, 1.0, 0.0]] if k < 25 else [[0.6, 0.6, 1.0 if k < 32 else 0.0]]
+        action = [[0.0, 1.0, 0.0]] if k < 20 else [[0.8, 0.6, 1.0 if k < 27 else 0.0]]
         out = env.step(action)
         paid += out.terms[0, rewards.DRIFT]
         if out.terminated[0]:
@@ -310,7 +310,7 @@ def test_drift_mode_pays_for_a_slide(car, ring):
     still = make(car, ring, cars=1, drift=False, random_start=False, both_directions=False)
     still.reset()
     for k in range(40):
-        out = still.step([[0.0, 1.0, 0.0]] if k < 25 else [[0.6, 0.6, 1.0]])
+        out = still.step([[0.0, 1.0, 0.0]] if k < 20 else [[0.8, 0.6, 1.0]])
         assert out.terms[0, rewards.DRIFT] == 0
 
 
