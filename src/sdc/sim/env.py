@@ -1,0 +1,347 @@
+"""BatchedEnv: N cars on one track, stepped together on arrays.
+
+Cars don't see or hit each other. Each runs its own episode and is reset as soon as it ends;
+the observation it ended on is returned separately as `final_obs`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import ClassVar, Literal
+
+import numpy as np
+
+from sdc.geometry import Array
+from sdc.settings import Settings, SettingsError
+from sdc.sim import rewards
+from sdc.sim.car import Car
+from sdc.sim.collision import clearance, outline_samples
+from sdc.sim.lidar import Lidar, LidarSettings
+from sdc.sim.physics import CarState, Controls, grip_params, rear_slip_angle, step_grip
+from sdc.sim.rewards import DriftSettings, RewardWeights
+from sdc.sim.track import Track
+from sdc.sim.track_gen import TrackPool
+
+# reference car for scaling the context inputs (the built-in 1:10 car)
+REF_LENGTH, REF_WIDTH, REF_MASS, REF_SPEED = 0.55, 0.30, 3.5, 8.0
+OBS_LIMIT = 5.0  # observations are scaled to about -1..1 and clipped to this
+
+STEER_LEVELS = (-1.0, -0.5, 0.0, 0.5, 1.0)
+THROTTLE_LEVELS = (1.0, 0.0, -1.0)
+DISCRETE_ACTIONS = np.array(
+    [(s, t, h) for s in STEER_LEVELS for t in THROTTLE_LEVELS for h in (0.0, 1.0)]
+)
+
+
+class End(IntEnum):
+    NONE = 0
+    CRASH = 1
+    SPIN = 2
+    STALL = 3
+    FINISHED = 4  # reached the end of an open track
+    TIME = 5  # the only truncation
+
+
+@dataclass(frozen=True)
+class EnvSettings(Settings):
+    SCHEMA: ClassVar[int] = 1
+
+    cars: int = 16
+    physics_hz: int = 200
+    agent_hz: int = 20
+    episode_seconds: float = 60.0
+    stall_seconds: float = 3.0
+    stall_progress: float = 0.3  # metres of new progress that reset the stall timer
+    drift: bool = False
+    blend_speed: float = 1.5
+    observation: Literal["sim", "hardware"] = "sim"
+    action_delay: int = 0  # agent steps between choosing an action and it taking effect
+    observation_delay: int = 0  # agent steps the observation lags behind the world
+    random_start: bool = True
+    both_directions: bool = True
+    collision_spacing: float = 0.02
+    lidar: LidarSettings = field(default_factory=LidarSettings)
+    rewards: RewardWeights = field(default_factory=RewardWeights)
+    drift_reward: DriftSettings = field(default_factory=DriftSettings)
+
+    def validate(self) -> None:
+        if self.cars < 1:
+            raise SettingsError("need at least one car")
+        if self.agent_hz <= 0 or self.physics_hz % self.agent_hz:
+            raise SettingsError("physics_hz must be a multiple of agent_hz")
+        if self.episode_seconds <= 0 or self.stall_seconds <= 0:
+            raise SettingsError("episode_seconds and stall_seconds must be positive")
+        if self.action_delay < 0 or self.observation_delay < 0:
+            raise SettingsError("delays can't be negative")
+        self.rewards.check_episode_length(self.max_steps)
+
+    @property
+    def substeps(self) -> int:
+        return self.physics_hz // self.agent_hz
+
+    @property
+    def max_steps(self) -> int:
+        return round(self.episode_seconds * self.agent_hz)
+
+
+@dataclass
+class Step:
+    obs: np.ndarray  # (cars, obs_size) float32, after any resets
+    reward: Array  # (cars,), terms combined with the env's weights
+    terms: Array  # (cars, 5), see rewards.TERMS
+    terminated: np.ndarray
+    truncated: np.ndarray
+    final_obs: np.ndarray  # the observation each car ended its episode on (rows of done cars)
+    end: np.ndarray  # End reason per car
+    episode_steps: np.ndarray  # length of the episode that just ended, else steps so far
+    episode_progress: Array  # metres along the track in the episode that just ended
+
+
+class BatchedEnv:
+    def __init__(
+        self,
+        car: Car,
+        tracks: Track | TrackPool,
+        settings: EnvSettings | None = None,
+        seed: int | None = None,
+    ) -> None:
+        self.settings = s = settings or EnvSettings()
+        self.car = car
+        self.params = car.params()
+        self.grip = grip_params(self.params)
+        self.tracks = tracks
+        self.rng = np.random.default_rng(seed)
+        self.n = s.cars
+        self.dt = 1.0 / s.physics_hz
+        self.agent_dt = 1.0 / s.agent_hz
+        self.samples = outline_samples(car.footprint, s.collision_spacing)
+        self.lidar = Lidar(s.lidar, mount=(float(car.footprint[:, 0].max()), 0.0))
+        self.scan_every = max(1, round(s.agent_hz / s.lidar.scan_hz))
+        self.weights = s.rewards.vector()
+        p = self.params
+        beta = math.atan(p.lr / p.wheelbase * math.tan(p.max_steer))
+        self.max_yaw_rate = p.max_speed * math.sin(beta) / p.lr
+        self._context = self._make_context()
+        self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 5)
+        self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
+        self._allocate()
+
+    # --- public ---
+
+    @property
+    def context(self) -> Array:
+        """Settings the model is conditioned on, (cars, context_size)."""
+        return np.repeat(self._context[None], self.n, axis=0)
+
+    @property
+    def context_size(self) -> int:
+        return len(self._context)
+
+    def reset(self, seed: int | None = None, track: Track | None = None) -> np.ndarray:
+        """Start every car on a fresh episode. Picks a new track from the pool unless given."""
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        if track is not None:
+            self.track = track
+        elif isinstance(self.tracks, TrackPool):
+            self.track = self.tracks.sample(self.rng)
+        self._allocate()
+        self._reset_cars(np.ones(self.n, dtype=bool))
+        return self._delayed_obs()
+
+    def step(self, actions: Array) -> Step:
+        """Apply (cars, 3) actions: steer -1..1, throttle -1..1, handbrake 0..1."""
+        s, p, n = self.settings, self.params, self.n
+        actions = np.clip(np.asarray(actions, dtype=np.float64).reshape(n, 3), -1, 1)
+        actions[:, 2] = np.maximum(actions[:, 2], 0)
+        self._actions.append(actions)
+        applied = self._actions[0]
+        controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
+        controls.handbrake[:] = applied[:, 2] > 0.5
+
+        crash = np.zeros(n, dtype=bool)
+        for _ in range(s.substeps):
+            step_grip(self.state, controls, self.grip, self.dt)
+            hit = clearance(self.track, self.samples, self.state) <= 0
+            if hit.any():
+                # stop the crashed cars where they hit instead of letting them drive on
+                st = self.state
+                st.vx[hit] = st.vy[hit] = st.yaw_rate[hit] = 0.0
+                crash |= hit
+        self.last_controls = applied
+
+        progress = self._update_progress()
+        self.steps += 1
+
+        body_slip = np.abs(np.arctan2(self.state.vy, np.abs(self.state.vx) + 1e-9))
+        spin = (body_slip > math.radians(s.drift_reward.spin_deg)) & (self.state.vx > s.blend_speed)
+        stall = self.stall_time >= s.stall_seconds
+        finished = np.zeros(n, dtype=bool)
+        if not self.track.closed:
+            remaining = np.where(self.direction > 0, self.track.length - self.s, self.s)
+            finished = remaining <= self.params.length  # mirrors the start, a car length in
+
+        end = np.full(n, End.NONE, dtype=np.int64)
+        end[finished] = End.FINISHED
+        end[stall] = End.STALL
+        end[spin] = End.SPIN
+        end[crash] = End.CRASH
+        terminated = end != End.NONE
+        truncated = ~terminated & (self.steps >= s.max_steps)
+        end[truncated] = End.TIME
+
+        terms = np.zeros((n, len(rewards.TERMS)))
+        terms[:, rewards.PROGRESS] = progress
+        terms[:, rewards.SPEED] = self.state.vx / p.max_speed
+        terms[:, rewards.TIME] = 1.0
+        terms[:, rewards.CRASH] = crash | spin | stall
+        terms[:, rewards.DRIFT] = rewards.drift_term(
+            rear_slip_angle(self.state, p),
+            self.state.vx,
+            progress,
+            s.drift,
+            s.blend_speed,
+            self.agent_dt,
+            s.drift_reward,
+        )
+        reward = rewards.combine(terms, self.weights)
+
+        self._observe(scan_mask=(self.steps % self.scan_every == 0))
+        final_obs = self._delayed_obs()
+        done = terminated | truncated
+        episode_steps = self.steps.copy()
+        episode_progress = self.travelled.copy()
+        if done.any():
+            self._reset_cars(done)
+        return Step(
+            obs=self._delayed_obs(),
+            reward=reward,
+            terms=terms,
+            terminated=terminated,
+            truncated=truncated,
+            final_obs=final_obs,
+            end=end,
+            episode_steps=episode_steps,
+            episode_progress=episode_progress,
+        )
+
+    # --- internals ---
+
+    def _allocate(self) -> None:
+        n, s = self.n, self.settings
+        self.state = CarState.zeros(n)
+        self.direction = np.ones(n)
+        self.segment = np.full(n, -1, dtype=np.int64)
+        self.s = np.zeros(n)
+        self.lateral = np.zeros(n)
+        self.travelled = np.zeros(n)
+        self.best = np.zeros(n)
+        self.stall_time = np.zeros(n)
+        self.steps = np.zeros(n, dtype=np.int64)
+        self.scan = np.zeros((n, s.lidar.beams))
+        self.last_controls = np.zeros((n, 3))
+        zeros = np.zeros((n, 3))
+        self._actions: deque[Array] = deque([zeros] * (s.action_delay + 1), s.action_delay + 1)
+        empty = np.zeros((n, self.obs_size), dtype=np.float32)
+        size = s.observation_delay + 1
+        self._obs: deque[np.ndarray] = deque([empty] * size, size)
+
+    def _reset_cars(self, mask: np.ndarray) -> None:
+        s, track, k = self.settings, self.track, int(mask.sum())
+        if track.closed:
+            start = (
+                self.rng.uniform(0, track.length, k)
+                if s.random_start
+                else np.full(k, float(track._s[track.spec.start_index]))
+            )
+            direction = (
+                self.rng.choice([-1.0, 1.0], k)
+                if s.both_directions
+                else np.full(k, float(track.spec.start_direction))
+            )
+        else:
+            # open tracks are driven from one end to the other
+            direction = self.rng.choice([-1.0, 1.0], k) if s.both_directions else np.ones(k)
+            start = np.where(direction > 0, 0.0, track.length)
+            # start a car length in so the nose isn't past the end
+            start = start + direction * self.params.length
+        poses = [track.pose_at(float(a), int(d)) for a, d in zip(start, direction, strict=True)]
+        self.state.reset(
+            mask,
+            np.array([q.x for q in poses]),
+            np.array([q.y for q in poses]),
+            np.array([q.yaw for q in poses]),
+        )
+        self.direction[mask] = direction
+        self.segment[mask] = -1
+        seg, arc, lat = track.project_many(
+            self.state.x[mask], self.state.y[mask], self.segment[mask]
+        )
+        self.segment[mask], self.s[mask], self.lateral[mask] = seg, arc, lat
+        self.travelled[mask] = self.best[mask] = self.stall_time[mask] = 0.0
+        self.steps[mask] = 0
+        self.last_controls[mask] = 0.0
+        for a in self._actions:
+            a[mask] = 0.0
+        fresh = self._observe(scan_mask=mask, rows=mask)
+        for o in self._obs:
+            o[mask] = fresh[mask]
+
+    def _update_progress(self) -> Array:
+        seg, arc, lat = self.track.project_many(self.state.x, self.state.y, self.segment)
+        progress = self.track.progress_delta(self.s, arc) * self.direction
+        self.segment, self.s, self.lateral = seg, arc, lat
+        self.travelled += progress
+        gained = self.travelled >= self.best + self.settings.stall_progress
+        self.best = np.where(gained, self.travelled, self.best)
+        self.stall_time = np.where(gained, 0.0, self.stall_time + self.agent_dt)
+        return np.asarray(progress)
+
+    def _observe(self, scan_mask: np.ndarray, rows: np.ndarray | None = None) -> np.ndarray:
+        """Build the current observation and push it into the delay line."""
+        s, p, st = self.settings, self.params, self.state
+        if scan_mask.any():
+            self.scan[scan_mask] = self.lidar.scan(self.track, st.subset(scan_mask), self.rng)
+
+        parts = [
+            self.scan / s.lidar.max_range,
+            (st.vx / p.max_speed)[:, None],
+        ]
+        if s.observation == "sim":
+            parts.append((st.vy / p.max_speed)[:, None])
+        parts += [
+            (st.yaw_rate / self.max_yaw_rate)[:, None],
+            (st.steer / p.max_steer)[:, None],
+            self.last_controls[:, 1:3],
+        ]
+        if s.observation == "sim":
+            heading = self.track.headings[self.segment] + np.where(self.direction < 0, math.pi, 0)
+            error = np.mod(st.yaw - heading + math.pi, 2 * math.pi) - math.pi
+            half_width = self.track.width[self.segment] / 2
+            parts += [
+                (error / math.pi)[:, None],
+                (self.lateral * self.direction / half_width)[:, None],
+            ]
+        obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
+        if rows is None:
+            self._obs.append(obs)
+        return obs
+
+    def _delayed_obs(self) -> np.ndarray:
+        return self._obs[0].copy()
+
+    def _make_context(self) -> Array:
+        s, p = self.settings, self.params
+        w = self.weights / np.abs(self.weights).sum()
+        values = [
+            p.length / REF_LENGTH - 1,
+            p.width / REF_WIDTH - 1,
+            p.mass / REF_MASS - 1,
+        ]
+        if s.observation == "sim":
+            values.append(p.mu - 1)
+        values += [p.max_speed / REF_SPEED - 1, 1.0 if s.drift else -1.0, *w]
+        return np.array(values, dtype=np.float32)

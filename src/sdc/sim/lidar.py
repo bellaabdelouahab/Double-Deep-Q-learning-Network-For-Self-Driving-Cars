@@ -1,0 +1,111 @@
+"""2D LiDAR, sphere-traced on the track's signed distance field.
+
+Each beam jumps forward by the distance to the nearest wall, which is always a safe step, so
+it reaches a wall in a few dozen steps instead of marching cell by cell.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import ClassVar
+
+import numpy as np
+from numba import njit
+
+from sdc.geometry import Array
+from sdc.settings import Settings, SettingsError
+from sdc.sim.field import sdf_at
+from sdc.sim.physics import CarState
+from sdc.sim.track import Track
+
+HIT_TOLERANCE = 0.005
+MAX_STEPS = 96
+
+
+@dataclass(frozen=True)
+class LidarSettings(Settings):
+    SCHEMA: ClassVar[int] = 1
+
+    beams: int = 32
+    fov_deg: float = 270.0
+    max_range: float = 10.0
+    noise: float = 0.01  # standard deviation as a fraction of the distance
+    dropout: float = 0.0  # chance a beam returns nothing (reads as max range)
+    scan_hz: float = 10.0
+    mount: tuple[float, float] | None = None  # car frame; None = front centre of the car
+
+    def validate(self) -> None:
+        if self.beams < 1:
+            raise SettingsError("need at least one beam")
+        if not 0 < self.fov_deg <= 360:
+            raise SettingsError("fov_deg must be in (0, 360]")
+        if self.max_range <= 0 or self.scan_hz <= 0:
+            raise SettingsError("max_range and scan_hz must be positive")
+        if self.noise < 0 or not 0 <= self.dropout < 1:
+            raise SettingsError("noise must be >= 0 and dropout in [0, 1)")
+
+
+def beam_angles(beams: int, fov_deg: float) -> np.ndarray:
+    """Beam directions relative to the car's heading, right to left."""
+    fov = math.radians(fov_deg)
+    if beams == 1:
+        return np.zeros(1)
+    if fov_deg == 360:
+        return np.arange(beams) * (2 * math.pi / beams) - math.pi
+    return np.linspace(-fov / 2, fov / 2, beams)
+
+
+@njit(cache=True)
+def trace(
+    sdf: np.ndarray,
+    ox: float,
+    oy: float,
+    res: float,
+    x: np.ndarray,
+    y: np.ndarray,
+    yaw: np.ndarray,
+    angles: np.ndarray,
+    max_range: float,
+) -> np.ndarray:
+    """Distance along every beam to the first wall, shape (cars, beams)."""
+    out = np.empty((x.shape[0], angles.shape[0]))
+    for i in range(x.shape[0]):
+        for b in range(angles.shape[0]):
+            dx = math.cos(yaw[i] + angles[b])
+            dy = math.sin(yaw[i] + angles[b])
+            t = 0.0
+            for _ in range(MAX_STEPS):
+                d = sdf_at(sdf, ox, oy, res, x[i] + dx * t, y[i] + dy * t)
+                if d <= HIT_TOLERANCE:
+                    break
+                t += d
+                if t >= max_range:
+                    t = max_range
+                    break
+            out[i, b] = max(t, 0.0)
+    return out
+
+
+class Lidar:
+    def __init__(self, settings: LidarSettings, mount: tuple[float, float]) -> None:
+        self.settings = settings
+        self.mount = settings.mount or mount
+        self.angles = beam_angles(settings.beams, settings.fov_deg)
+
+    def scan(self, track: Track, state: CarState, rng: np.random.Generator | None = None) -> Array:
+        """Distances in metres, shape (cars, beams). Pass `rng` to add noise and dropout."""
+        c, s = np.cos(state.yaw), np.sin(state.yaw)
+        mx, my = self.mount
+        x = state.x + c * mx - s * my
+        y = state.y + s * mx + c * my
+        ox, oy = track.origin
+        r = self.settings.max_range
+        d = trace(track.sdf, ox, oy, track.resolution, x, y, state.yaw, self.angles, r)
+        if rng is not None:
+            if self.settings.noise > 0:
+                d = d * (1 + self.settings.noise * rng.standard_normal(d.shape))
+            if self.settings.dropout > 0:
+                d = np.where(rng.random(d.shape) < self.settings.dropout, r, d)
+            d = np.clip(d, 0.0, r)
+        return d
