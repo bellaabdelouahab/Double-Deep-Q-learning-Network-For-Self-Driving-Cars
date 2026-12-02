@@ -23,7 +23,7 @@ class RewardWeights(Settings):
 
     progress: float = 1.0
     speed: float = 0.0
-    time: float = 0.005
+    time: float = 0.05  # = crash x (1 - gamma) for the default gamma, see check_discount
     crash: float = 10.0
     drift: float = 0.0
 
@@ -37,12 +37,19 @@ class RewardWeights(Settings):
         """Weights with the sign each term enters the reward with."""
         return np.array([self.progress, self.speed, self.time, self.crash, self.drift])
 
-    def check_episode_length(self, max_steps: int) -> None:
-        # crashing early must never cost less than driving on until the time limit
-        if self.crash <= self.time * max_steps:
+    def check_discount(self, gamma: float) -> None:
+        """Stopping must never be cheaper than crashing.
+
+        A stall ends like a crash, but seconds later, and discounting makes a later penalty
+        smaller. Waiting n steps then crashing costs time·(1 - γⁿ)/(1 - γ) + γⁿ·crash, which is
+        at least `crash` exactly when time >= crash·(1 - γ). Below that, a policy that doubts
+        it can drive learns to park (it did, in our early runs).
+        """
+        need = self.crash * (1 - gamma)
+        if self.time < need * (1 - 1e-9):
             raise SettingsError(
-                f"crash weight {self.crash} must beat the time cost of a full episode "
-                f"({self.time} x {max_steps} steps)"
+                f"time weight {self.time} must be at least crash x (1 - gamma) = {need:.4g}, "
+                "or stopping becomes cheaper than crashing"
             )
 
 
