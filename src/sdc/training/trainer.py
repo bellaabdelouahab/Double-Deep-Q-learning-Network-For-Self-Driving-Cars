@@ -32,6 +32,7 @@ from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackGenSettings, TrackPool
+from sdc.training.context import Curriculum, GeneralistSettings
 from sdc.training.demos import load_demos
 from sdc.training.library import EvalRecorder
 
@@ -90,6 +91,8 @@ class TrainSettings(Settings):
     agent: DDQNSettings = field(default_factory=DDQNSettings)
     sac: SACSettings = field(default_factory=SACSettings)
     tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
+    # one model for many settings (training/context.py); off: everything as in `env`
+    generalist: GeneralistSettings = field(default_factory=GeneralistSettings)
 
     def validate(self) -> None:
         if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
@@ -198,7 +201,14 @@ class Trainer:
         self.env = BatchedEnv(self.car, self.pool, s.env, seed=s.seed)
         self.agent = make_agent(s, self.env.obs_size, self.env.context_size)
         weights = s.env.rewards.vector()
-        self.weights = lambda n: np.tile(weights, (n, 1))  # fixed weights for now (stage 1)
+        self.weights = lambda n: np.tile(weights, (n, 1))
+        self.curriculum: Curriculum | None = None
+        if s.generalist.enabled:
+            curriculum = Curriculum(s.generalist, s.env.rewards, s.env.drift, s.learner.gamma)
+            self.curriculum = curriculum
+            self.env.sampler = curriculum.episode
+            relabel_rng = np.random.default_rng(s.seed + 20_000)
+            self.weights = lambda n: curriculum.relabel(relabel_rng, n)
         self.best = -np.inf
         self.episodes = 0
         self.report: Report = lambda kind, data: None
@@ -269,6 +279,8 @@ class Trainer:
                 )
             )
             obs = out.obs
+            if done.any():
+                context = self.env.context  # a new episode may drive with other settings
 
             episode_return += out.reward
             self.episodes += int(done.sum())
@@ -290,6 +302,7 @@ class Trainer:
                 row = {
                     "transitions": self.transitions,
                     "updates": self.agent.updates,
+                    **({"stage": self.curriculum.stage} if self.curriculum else {}),
                     "epsilon": round(self.exploration, 4),
                     "per_second": round((self.transitions - started_at) / elapsed),
                     "episodes": self.episodes,
@@ -346,6 +359,8 @@ class Trainer:
         if result.laps > self.best:
             self.best = result.laps
             self.agent.save_policy(self.folder / "best.keras")
+        if self.curriculum is not None and self.curriculum.advance(result.laps):
+            log.info("curriculum: on to stage %d, %s", self.curriculum.stage, self.curriculum.name)
         self.report("eval", {**row, "best": self.best})
         return result
 
@@ -367,6 +382,8 @@ class Trainer:
             "next_log": self.next_log,
             "env_rng": self.env.rng.bit_generator.state,
         }
+        if self.curriculum is not None:
+            state["stage"] = self.curriculum.stage
         (folder / "trainer.json").write_text(json.dumps(state))
         # Windows can't rename over a folder, so: current -> old, new -> current, drop old
         if final.exists():
@@ -385,6 +402,8 @@ class Trainer:
         self.next_checkpoint = state["next_checkpoint"]
         self.next_log = state["next_log"]
         self.env.rng.bit_generator.state = state["env_rng"]
+        if self.curriculum is not None:
+            self.curriculum.stage = state.get("stage", self.curriculum.stage)
         log.info("resumed %s at %d transitions", self.folder, self.transitions)
 
     def _write(self, name: str, row: dict[str, Any]) -> None:

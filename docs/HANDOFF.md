@@ -37,7 +37,9 @@ experiments so they don't mix with the user's own runs.
 | 5: track editor | done; 5b (train on drawn tracks) is in the PR that added this file |
 | 6: drift physics + SAC | done: dynamic bicycle with Pacejka tyres, `algorithm: "sac"` in the trainer |
 | 7: library | done: evaluation drives recorded, Library panel, `sdc runs/replay/import` |
-| 8-11: cloud, generalist, hardening, ROS | 8 skipped for now (the user's call); 9-10 next |
+| 8: cloud | skipped for now (the user's call; maybe later with JAX) |
+| 9: generalist | done: per-episode drift and weights, relabelling, 3-stage curriculum; car profiles still fixed |
+| 10-11: hardening, ROS | later |
 
 ## Current work: stable DDQN training
 
