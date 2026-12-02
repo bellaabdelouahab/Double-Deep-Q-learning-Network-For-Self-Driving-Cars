@@ -203,3 +203,19 @@ def test_trainer_refuses_different_settings_for_an_existing_run(tmp_path):
     Trainer(tmp_path / "run", tiny_run())
     with pytest.raises(SettingsError, match="different settings"):
         Trainer(tmp_path / "run", tiny_run(seed=5))
+
+
+def test_soft_target_moves_a_fraction_towards_the_online_net():
+    s = DDQNSettings(
+        batch_size=16, learning_starts=16, replay_size=100, hidden=(8,), target_tau=0.1
+    )
+    agent = DDQN(obs_size=2, context_size=5, actions=3, settings=s, seed=0)
+    agent.add(batch(64))
+    before = [w.copy() for w in agent.target.get_weights()]
+    agent.update(fixed)
+    online = agent.online.get_weights()
+    for t, b, o in zip(agent.target.get_weights(), before, online, strict=True):
+        assert np.allclose(t, 0.1 * o + 0.9 * b, atol=1e-6)
+    assert not np.allclose(agent.target.get_weights()[0], online[0])  # no hard copy either
+    with pytest.raises(SettingsError, match="target_tau"):
+        DDQNSettings(target_tau=1.5)

@@ -42,6 +42,9 @@ class DDQNSettings(Settings):
     learning_starts: int = 10_000  # transitions before the first update
     replay_ratio: float = 0.25  # gradient updates per transition
     target_update: int = 2_000  # gradient updates between hard copies to the target net
+    # above 0: instead of hard copies, the target moves this fraction towards the online net
+    # after every update (Polyak averaging), so the targets drift instead of jumping
+    target_tau: float = 0.0
     n_step: int = 1
     epsilon_start: float = 1.0
     epsilon_end: float = 0.01
@@ -59,6 +62,8 @@ class DDQNSettings(Settings):
             raise SettingsError("n_step must be at least 1")
         if self.replay_ratio <= 0 or self.target_update < 1:
             raise SettingsError("replay_ratio and target_update must be positive")
+        if not 0 <= self.target_tau <= 1:
+            raise SettingsError("target_tau must be in [0, 1]")
         if not 0 <= self.epsilon_end <= self.epsilon_start <= 1:
             raise SettingsError("need 0 <= epsilon_end <= epsilon_start <= 1")
 
@@ -217,7 +222,7 @@ class DDQN:
         x_next = np.hstack([b["next_obs"], context])
         loss, q = self._train(x, b["action"], reward, x_next, b["terminated"], b["discount"])
         self.updates += 1
-        if self.updates % s.target_update == 0:
+        if not s.target_tau and self.updates % s.target_update == 0:
             self.target.set_weights(self.online.get_weights())
         return {"loss": float(loss), "q": float(q)}
 
@@ -239,6 +244,10 @@ class DDQN:
             loss = self.loss(y, q)
         variables = self.online.trainable_variables
         self.optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables, strict=True))
+        tau = self.settings.target_tau
+        if tau:  # a Python constant, so this branch is fixed when the function is traced
+            for t, o in zip(self.target.weights, self.online.weights, strict=True):
+                t.assign(tau * o + (1.0 - tau) * t)
         return loss, tf.reduce_mean(q)
 
     # --- saving ---
