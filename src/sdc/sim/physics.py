@@ -218,6 +218,17 @@ def per_car(packed: np.ndarray, n: int) -> np.ndarray:
 
 
 @njit(cache=True)
+def _axle_mu(mu: float, load: float, static: float, shift: float, sensitivity: float) -> float:
+    """Friction of an axle's two tyres together when `shift` newtons move from one to the
+    other: each tyre's friction falls with its load, so the pair grips less than one."""
+    total = 0.0
+    for n in (load / 2 + shift, load / 2 - shift):
+        n = max(n, 0.0)
+        total += max(mu * (1 - sensitivity * (n / (static / 2) - 1)), 0.2 * mu) * n
+    return total / max(load, 1e-9)
+
+
+@njit(cache=True)
 def _tyre_force(alpha: float, load: float, mu: float, b: float, c: float) -> float:
     return mu * load * math.sin(c * math.atan(b * alpha))
 
@@ -252,6 +263,7 @@ def _drift(
             p[i, 18],
             p[i, 19],
         )
+        width, sensitivity = p[i, 20], p[i, 21]
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
         steer[i] += min(max(target - steer[i], -step), step)
@@ -298,14 +310,19 @@ def _drift(
                 fx_f, fx_r = 0.0, force
             else:
                 fx_f, fx_r = force * load_f / (load_f + load_r), force * load_r / (load_f + load_r)
-            limit_f, limit_r = mu * load_f, mu * load_r
+            # sideways, the outer tyre of each axle takes load from the inner one
+            side = mass * u * r * cg_height / (0.85 * width)
+            static_f = mass * GRAVITY * lr / wheelbase
+            mu_f = _axle_mu(mu, load_f, static_f, side * lr / wheelbase / 2, sensitivity)
+            mu_r = _axle_mu(mu, load_r, static_r, side * lf / wheelbase / 2, sensitivity)
+            limit_f, limit_r = mu_f * load_f, mu_r * load_r
             # the handbrake pulls the rear wheels back, and locks them once it beats the grip
             hb_force = pull * hb_strength * mu * static_r
             locked = hb_force >= limit_r
             if pull > 0 and u > STOP_SPEED:
                 fx_r -= hb_force
             fx_f = min(max(fx_f, -limit_f), limit_f)
-            fy_f = _tyre_force(slip_f[i], load_f, mu, tyre_b, tyre_c)
+            fy_f = _tyre_force(slip_f[i], load_f, mu_f, tyre_b, tyre_c)
             room_f = math.sqrt(max(limit_f * limit_f - fx_f * fx_f, 0.0))
             fy_f = min(max(fy_f, -room_f), room_f)
             if locked:
@@ -316,7 +333,7 @@ def _drift(
                 fy_r = -limit_r * sy / norm
             else:
                 fx_r = min(max(fx_r, -limit_r), limit_r)
-                fy_r = _tyre_force(slip_r[i], load_r, mu, tyre_b, tyre_c)
+                fy_r = _tyre_force(slip_r[i], load_r, mu_r, tyre_b, tyre_c)
                 room_r = math.sqrt(max(limit_r * limit_r - fx_r * fx_r, 0.0))
                 fy_r = min(max(fy_r, -room_r), room_r)
             cos_d, sin_d = math.cos(d), math.sin(d)
@@ -363,6 +380,8 @@ def drift_params(p: CarParams, blend_speed: float) -> np.ndarray:
             p.motor_lag,
             p.handbrake,
             p.relaxation,
+            p.width,
+            p.load_sensitivity,
         ]
     )
 

@@ -269,7 +269,7 @@ def test_braking_shifts_weight_forward():
     for h in (0.01, 0.15):
         rows[h] = corner(dataclasses.replace(p, cg_height=h), 0.5, -1.0, 0.0, 30, settle=0.9)
     assert rows[0.15][:, 2].max() > rows[0.01][:, 2].max() + 2  # degrees of rear slip
-    assert rows[0.15][-1, 1] > 1.2 * rows[0.01][-1, 1]  # yaw rate
+    assert rows[0.15][-1, 1] > 1.08 * rows[0.01][-1, 1]  # yaw rate
 
 
 def test_air_drag_slows_a_fast_car():
@@ -317,3 +317,13 @@ def test_low_grip_patches():
     at = grip_at(found[:1], np.array([x, x + r / 2, x + 2 * r]), np.array([y, y, y]))
     assert at == pytest.approx([g, 1 - (1 - g) / 2, 1.0])
     assert len(patches(track, SurfaceSettings())) == 0
+
+
+def test_shifting_load_sideways_costs_grip():
+    """A tall car corners with less grip: its outer tyres can't make up what the inner lose."""
+    p = Car.builtin().params()
+    lateral = {}
+    for h in (0.1, 0.3):
+        rows = corner(dataclasses.replace(p, cg_height=h), 1.0, 1.0, 0.0, 400, settle=1.0)
+        lateral[h] = (rows[-100:, 0] * rows[-100:, 1]).mean()  # m/s², speed x yaw rate
+    assert lateral[0.3] < 0.92 * lateral[0.1]
