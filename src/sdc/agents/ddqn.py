@@ -1,0 +1,273 @@
+"""Double DQN (van Hasselt, Guez & Silver, 2015), everything in one file.
+
+Settings, replay buffer, network, acting and the update step. The paper's target (eq. 4):
+
+    y = r + γ · Q_target(s', argmax_a Q_online(s', a))      and y = r when s' is terminal
+
+The online network picks the next action and the target network scores it, which removes
+most of DQN's overestimation. `n_step` > 1 gives the n-step version used by Rainbow (Hessel
+et al., 2017): r becomes the discounted sum of the next n rewards and γ becomes γⁿ. It's off by
+default: without a correction it also credits the exploration's random actions, and in our
+runs it learned slower than the plain target.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, ClassVar
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+import keras
+import numpy as np
+import tensorflow as tf
+
+from sdc.agents.base import Transitions, WeightSampler, relabel
+from sdc.settings import Settings, SettingsError
+from sdc.sim import rewards
+
+
+@dataclass(frozen=True)
+class DDQNSettings(Settings):
+    SCHEMA: ClassVar[int] = 1
+
+    gamma: float = 0.995
+    learning_rate: float = 3e-4
+    batch_size: int = 256
+    replay_size: int = 1_000_000
+    learning_starts: int = 10_000  # transitions before the first update
+    replay_ratio: float = 0.25  # gradient updates per transition
+    target_update: int = 2_000  # gradient updates between hard copies to the target net
+    n_step: int = 1
+    epsilon_start: float = 1.0
+    epsilon_end: float = 0.01
+    epsilon_transitions: int = 60_000  # linear decay; slower decays learned much later in tests
+    epsilon_eval: float = 0.001  # the paper's tuned evaluation epsilon
+    hidden: tuple[int, ...] = (256, 256)
+    grad_clip: float = 10.0
+
+    def validate(self) -> None:
+        if not 0 < self.gamma < 1:
+            raise SettingsError("gamma must be in (0, 1)")
+        if self.batch_size < 1 or self.replay_size < self.batch_size:
+            raise SettingsError("replay must hold at least one batch")
+        if self.n_step < 1:
+            raise SettingsError("n_step must be at least 1")
+        if self.replay_ratio <= 0 or self.target_update < 1:
+            raise SettingsError("replay_ratio and target_update must be positive")
+        if not 0 <= self.epsilon_end <= self.epsilon_start <= 1:
+            raise SettingsError("need 0 <= epsilon_end <= epsilon_start <= 1")
+
+
+class Replay:
+    """Fixed-size ring buffer of transitions, rewards kept as separate terms."""
+
+    def __init__(self, capacity: int, obs_size: int, context_size: int) -> None:
+        self.capacity = capacity
+        self.size = 0
+        self.next = 0
+        self.obs = np.zeros((capacity, obs_size), np.float32)
+        self.next_obs = np.zeros((capacity, obs_size), np.float32)
+        self.context = np.zeros((capacity, context_size), np.float32)
+        self.action = np.zeros(capacity, np.int32)
+        self.terms = np.zeros((capacity, len(rewards.TERMS)), np.float32)
+        self.terminated = np.zeros(capacity, np.float32)
+        self.discount = np.zeros(capacity, np.float32)  # γ^steps, steps <= n
+
+    def add(self, batch: Transitions, discount: np.ndarray) -> None:
+        rows = (self.next + np.arange(len(batch.action))) % self.capacity
+        self.obs[rows] = batch.obs
+        self.next_obs[rows] = batch.next_obs
+        self.context[rows] = batch.context
+        self.action[rows] = batch.action
+        self.terms[rows] = batch.terms
+        self.terminated[rows] = batch.terminated
+        self.discount[rows] = discount
+        self.next = int(rows[-1] + 1) % self.capacity
+        self.size = min(self.size + len(rows), self.capacity)
+
+    def sample(self, rng: np.random.Generator, n: int) -> dict[str, np.ndarray]:
+        i = rng.integers(self.size, size=n)
+        return {name: getattr(self, name)[i] for name in self._fields}
+
+    _fields = ("obs", "next_obs", "context", "action", "terms", "terminated", "discount")
+
+    def save(self, path: Path) -> None:
+        # stored oldest first, so loading into a different capacity keeps the newest
+        order = (self.next - self.size + np.arange(self.size)) % self.capacity
+        np.savez_compressed(path, **{f: getattr(self, f)[order] for f in self._fields})
+
+    def load(self, path: Path) -> None:
+        with np.load(path) as data:
+            n = min(len(data["action"]), self.capacity)
+            for f in self._fields:
+                getattr(self, f)[:n] = data[f][-n:]
+        self.size, self.next = n, n % self.capacity
+
+
+class NStep:
+    """Joins each car's next n steps into one transition (stopping early at an episode end).
+
+    Terms are summed with discounting, Σ γᵏ φₖ, which keeps relabelling exact because the
+    reward is linear in the terms.
+    """
+
+    def __init__(self, n: int, gamma: float) -> None:
+        self.n, self.gamma = n, gamma
+        self.window: deque[Transitions] = deque(maxlen=n)
+
+    def push(self, batch: Transitions) -> tuple[Transitions, np.ndarray] | None:
+        self.window.append(batch)
+        if len(self.window) < self.n:
+            return None
+        first = self.window[0]
+        cars = len(first.action)
+        alive = np.ones(cars, dtype=bool)
+        terms = np.zeros_like(first.terms)
+        next_obs = first.next_obs.copy()
+        terminated = np.zeros(cars, dtype=bool)
+        steps = np.zeros(cars)
+        for k, b in enumerate(self.window):
+            terms[alive] += self.gamma**k * b.terms[alive]
+            next_obs[alive] = b.next_obs[alive]
+            terminated[alive] = b.terminated[alive]
+            steps[alive] = k + 1
+            ended = b.terminated | (b.truncated if b.truncated is not None else False)
+            alive &= ~ended
+        out = Transitions(first.obs, first.context, first.action, terms, next_obs, terminated)
+        return out, (self.gamma**steps).astype(np.float32)
+
+
+def q_network(inputs: int, actions: int, hidden: tuple[int, ...]) -> keras.Model:
+    x = q_in = keras.Input((inputs,))
+    for units in hidden:
+        x = keras.layers.Dense(units)(x)
+        x = keras.layers.LayerNormalization()(x)
+        x = keras.layers.ReLU()(x)
+    return keras.Model(q_in, keras.layers.Dense(actions)(x))
+
+
+class DDQN:
+    def __init__(
+        self,
+        obs_size: int,
+        context_size: int,
+        actions: int,
+        settings: DDQNSettings | None = None,
+        seed: int = 0,
+    ) -> None:
+        self.settings = s = settings or DDQNSettings()
+        self.actions = actions
+        self.rng = np.random.default_rng(seed)
+        keras.utils.set_random_seed(seed)
+        inputs = obs_size + context_size
+        self.online = q_network(inputs, actions, s.hidden)
+        self.target = q_network(inputs, actions, s.hidden)
+        self.target.set_weights(self.online.get_weights())
+        self.optimizer = keras.optimizers.Adam(s.learning_rate, global_clipnorm=s.grad_clip)
+        self.optimizer.build(self.online.trainable_variables)
+        self.loss = keras.losses.Huber()
+        self.replay = Replay(s.replay_size, obs_size, context_size)
+        self.n_step = NStep(s.n_step, s.gamma)
+        self.transitions = 0  # seen, across all cars
+        self.updates = 0
+
+        spec = tf.TensorSpec([None, inputs], tf.float32)
+        self._q = tf.function(self.online, input_signature=[spec])
+        self._train = tf.function(self._train_step)
+
+    @property
+    def epsilon(self) -> float:
+        s = self.settings
+        done = min(self.transitions / s.epsilon_transitions, 1.0)
+        return s.epsilon_start + (s.epsilon_end - s.epsilon_start) * done
+
+    def act(self, obs: np.ndarray, context: np.ndarray, deterministic: bool = False) -> Any:
+        q = self._q(tf.constant(np.hstack([obs, context]), tf.float32)).numpy()
+        greedy = q.argmax(axis=1)
+        eps = self.settings.epsilon_eval if deterministic else self.epsilon
+        explore = self.rng.random(len(greedy)) < eps
+        return np.where(explore, self.rng.integers(self.actions, size=len(greedy)), greedy)
+
+    def add(self, batch: Transitions) -> None:
+        """Add one step of every car, in the same car order each time."""
+        self.transitions += len(batch.action)
+        joined = self.n_step.push(batch)
+        if joined is not None:
+            self.replay.add(*joined)
+
+    def ready(self) -> bool:
+        return self.replay.size >= max(self.settings.learning_starts, self.settings.batch_size)
+
+    def update(self, weights: WeightSampler) -> dict[str, float]:
+        s = self.settings
+        b = self.replay.sample(self.rng, s.batch_size)
+        reward, context = relabel(b["context"], b["terms"], weights(s.batch_size))
+        x = np.hstack([b["obs"], context])
+        x_next = np.hstack([b["next_obs"], context])
+        loss, q = self._train(x, b["action"], reward, x_next, b["terminated"], b["discount"])
+        self.updates += 1
+        if self.updates % s.target_update == 0:
+            self.target.set_weights(self.online.get_weights())
+        return {"loss": float(loss), "q": float(q)}
+
+    def _train_step(
+        self,
+        x: tf.Tensor,
+        action: tf.Tensor,
+        reward: tf.Tensor,
+        x_next: tf.Tensor,
+        done: tf.Tensor,
+        discount: tf.Tensor,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        # eq. 4: choose the next action with the online net, evaluate it with the target net
+        next_action = tf.argmax(self.online(x_next), axis=1)
+        next_q = tf.gather(self.target(x_next), next_action, batch_dims=1)
+        y = tf.stop_gradient(reward + discount * (1.0 - done) * next_q)
+        with tf.GradientTape() as tape:
+            q = tf.gather(self.online(x, training=True), action, batch_dims=1)
+            loss = self.loss(y, q)
+        variables = self.online.trainable_variables
+        self.optimizer.apply_gradients(zip(tape.gradient(loss, variables), variables, strict=True))
+        return loss, tf.reduce_mean(q)
+
+    # --- saving ---
+
+    def save_state(self, folder: Path, replay: bool = True) -> None:
+        """Everything needed to resume training. The replay buffer can be large."""
+        folder.mkdir(parents=True, exist_ok=True)
+        self.online.save_weights(folder / "online.weights.h5")
+        self.target.save_weights(folder / "target.weights.h5")
+        np.savez(folder / "optimizer.npz", *[v.numpy() for v in self.optimizer.variables])
+        counters = {
+            "transitions": self.transitions,
+            "updates": self.updates,
+            "rng": self.rng.bit_generator.state,
+            "settings": self.settings.to_dict(),
+        }
+        (folder / "agent.json").write_text(json.dumps(counters))
+        if replay:
+            self.replay.save(folder / "replay.npz")
+
+    def load_state(self, folder: Path) -> None:
+        self.online.load_weights(folder / "online.weights.h5")
+        self.target.load_weights(folder / "target.weights.h5")
+        with np.load(folder / "optimizer.npz") as data:
+            for v, key in zip(self.optimizer.variables, data.files, strict=True):
+                v.assign(data[key])
+        counters = json.loads((folder / "agent.json").read_text())
+        self.transitions, self.updates = counters["transitions"], counters["updates"]
+        self.rng.bit_generator.state = counters["rng"]
+        if (folder / "replay.npz").exists():
+            self.replay.load(folder / "replay.npz")
+
+    def save_policy(self, path: Path) -> None:
+        self.online.save(path)
+
+    def load_policy(self, path: Path) -> None:
+        self.online.set_weights(keras.models.load_model(path, safe_mode=True).get_weights())
+        self.target.set_weights(self.online.get_weights())

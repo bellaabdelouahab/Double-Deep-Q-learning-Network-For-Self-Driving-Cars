@@ -232,3 +232,11 @@ def test_project_many_matches_project():
     for i, p in enumerate(pts):
         ref = track.project(p)
         assert (seg[i], s[i], lateral[i]) == pytest.approx((ref.segment, ref.s, ref.lateral))
+
+
+def test_generated_bends_are_not_tighter_than_min_radius():
+    cfg = TrackGenSettings(min_radius=1.3)
+    rng = np.random.default_rng(2)
+    for _ in range(5):
+        line = np.array(generate(rng, cfg).centerline)
+        assert 1 / np.abs(geo.curvature(line, closed=True)).max() >= 1.3

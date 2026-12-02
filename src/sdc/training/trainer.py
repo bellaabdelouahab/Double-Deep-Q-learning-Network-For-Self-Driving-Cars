@@ -1,0 +1,237 @@
+"""Training loop: collect with the batched env, update the agent, evaluate, checkpoint.
+
+A run folder holds everything about one training run:
+
+    settings.json   the TrainSettings it was started with
+    train.csv       training progress every `log_every` transitions
+    eval.csv        evaluation results
+    best.keras      policy with the best evaluation score so far
+    checkpoint/     latest resumable state (agent, replay buffer, counters)
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, ClassVar
+
+import numpy as np
+
+from sdc.agents.base import Transitions
+from sdc.agents.ddqn import DDQN, DDQNSettings
+from sdc.settings import Settings, SettingsError
+from sdc.sim.car import Car
+from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
+from sdc.sim.track import Track
+from sdc.sim.track_gen import TrackGenSettings, TrackPool
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TrainSettings(Settings):
+    SCHEMA: ClassVar[int] = 1
+
+    transitions: int = 1_000_000
+    seed: int = 0
+    car: str = "red"
+    train_tracks: int = 32
+    eval_tracks: int = 4  # generated with a different seed, never trained on
+    eval_cars: int = 4  # per evaluation track, random start points and directions
+    eval_every: int = 50_000
+    checkpoint_every: int = 100_000
+    log_every: int = 10_000
+    keep_replay: bool = True  # include the replay buffer in checkpoints
+    env: EnvSettings = field(default_factory=EnvSettings)
+    agent: DDQNSettings = field(default_factory=DDQNSettings)
+    tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
+
+    def validate(self) -> None:
+        if min(self.transitions, self.train_tracks, self.eval_tracks, self.eval_cars) < 1:
+            raise SettingsError("transitions, track counts and eval_cars must be positive")
+        if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
+            raise SettingsError("intervals must be positive")
+
+
+@dataclass
+class EvalResult:
+    laps: float  # mean laps (progress / track length) per episode, the score
+    crash_rate: float
+    mean_return: float
+    mean_speed: float  # m/s along the track
+
+    def as_row(self) -> dict[str, float]:
+        return {k: round(v, 4) for k, v in self.__dict__.items()}
+
+
+def evaluate(
+    agent: DDQN, car: Car, tracks: list[Track], settings: EnvSettings, cars: int, seed: int
+) -> EvalResult:
+    """One deterministic episode per car on every track, same starts every time."""
+    env = BatchedEnv(car, tracks[0], settings.replace(cars=cars), seed=seed)
+    laps, crashes, returns, speeds = [], [], [], []
+    for k, track in enumerate(tracks):
+        obs = env.reset(seed=seed + k, track=track)
+        total = np.zeros(cars)
+        finished = np.zeros(cars, dtype=bool)
+        while not finished.all():
+            out = env.step(DISCRETE_ACTIONS[agent.act(obs, env.context, deterministic=True)])
+            total += np.where(finished, 0, out.reward)
+            done = (out.terminated | out.truncated) & ~finished
+            for i in np.flatnonzero(done):
+                laps.append(out.episode_progress[i] / track.length)
+                crashes.append(out.end[i] in (End.CRASH, End.SPIN, End.STALL))
+                returns.append(total[i])
+                speeds.append(out.episode_progress[i] / (out.episode_steps[i] * env.agent_dt))
+            finished |= done
+            obs = out.obs
+    return EvalResult(
+        float(np.mean(laps)),
+        float(np.mean(crashes)),
+        float(np.mean(returns)),
+        float(np.mean(speeds)),
+    )
+
+
+class Trainer:
+    def __init__(self, folder: Path, settings: TrainSettings | None = None) -> None:
+        """Start a new run in `folder`, or resume the one already there."""
+        self.folder = folder
+        saved = folder / "settings.json"
+        if saved.exists():
+            self.settings = s = TrainSettings.load(saved)
+            if settings is not None and settings != s:
+                raise SettingsError(f"{folder} already holds a run with different settings")
+        else:
+            self.settings = s = settings or TrainSettings()
+            folder.mkdir(parents=True, exist_ok=True)
+            s.save(saved)
+
+        self.car = Car.builtin(s.car)
+        self.pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks)
+        self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
+        self.env = BatchedEnv(self.car, self.pool, s.env, seed=s.seed)
+        self.agent = DDQN(
+            self.env.obs_size, self.env.context_size, len(DISCRETE_ACTIONS), s.agent, s.seed
+        )
+        weights = s.env.rewards.vector()
+        self.weights = lambda n: np.tile(weights, (n, 1))  # fixed weights for now (stage 1)
+        self.best = -np.inf
+        self.next_eval = s.eval_every
+        self.next_checkpoint = s.checkpoint_every
+        self.next_log = s.log_every
+        if (folder / "checkpoint" / "trainer.json").exists():
+            self._resume()
+
+    @property
+    def transitions(self) -> int:
+        return self.agent.transitions
+
+    def run(self, stop: Callable[[], bool] = lambda: False) -> None:
+        s = self.settings
+        obs = self.env.reset()
+        context = self.env.context
+        update_debt = 0.0
+        episode_return = np.zeros(self.env.n)
+        recent: dict[str, list[float]] = {"return": [], "laps": [], "crash": []}
+        stats = {"loss": float("nan"), "q": float("nan")}
+        started, started_at = time.perf_counter(), self.transitions
+
+        while self.transitions < s.transitions and not stop():
+            action = self.agent.act(obs, context)
+            out = self.env.step(DISCRETE_ACTIONS[action])
+            done = out.terminated | out.truncated
+            next_obs = np.where(done[:, None], out.final_obs, out.obs)
+            self.agent.add(
+                Transitions(
+                    obs, context, action, out.terms, next_obs, out.terminated, out.truncated
+                )
+            )
+            obs = out.obs
+
+            episode_return += out.reward
+            for i in np.flatnonzero(done):
+                recent["return"].append(episode_return[i])
+                recent["laps"].append(out.episode_progress[i] / self.env.track.length)
+                recent["crash"].append(float(out.end[i] in (End.CRASH, End.SPIN, End.STALL)))
+            episode_return[done] = 0.0
+
+            if self.agent.ready():
+                update_debt += self.env.n * s.agent.replay_ratio
+                while update_debt >= 1:
+                    stats = self.agent.update(self.weights)
+                    update_debt -= 1
+
+            if self.transitions >= self.next_log:
+                elapsed = time.perf_counter() - started
+                row = {
+                    "transitions": self.transitions,
+                    "updates": self.agent.updates,
+                    "epsilon": round(self.agent.epsilon, 4),
+                    "per_second": round((self.transitions - started_at) / elapsed),
+                    **{k: round(float(np.mean(v)), 4) if v else "" for k, v in recent.items()},
+                    **{k: round(v, 4) for k, v in stats.items()},
+                }
+                self._write("train.csv", row)
+                log.info(" ".join(f"{k}={v}" for k, v in row.items()))
+                recent = {k: [] for k in recent}
+                self.next_log += s.log_every
+
+            if self.transitions >= self.next_eval:
+                self._evaluate()
+                self.next_eval += s.eval_every
+                obs = self.env.reset()  # the next track from the pool
+                episode_return[:] = 0.0
+
+            if self.transitions >= self.next_checkpoint:
+                self.checkpoint()
+                self.next_checkpoint += s.checkpoint_every
+
+        self.checkpoint()
+
+    def _evaluate(self) -> EvalResult:
+        s = self.settings
+        result = evaluate(self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed)
+        self._write("eval.csv", {"transitions": self.transitions, **result.as_row()})
+        log.info("eval at %d: %s", self.transitions, result.as_row())
+        if result.laps > self.best:
+            self.best = result.laps
+            self.agent.save_policy(self.folder / "best.keras")
+        return result
+
+    def checkpoint(self) -> None:
+        folder = self.folder / "checkpoint"
+        self.agent.save_state(folder, replay=self.settings.keep_replay)
+        state: dict[str, Any] = {
+            "best": self.best,
+            "next_eval": self.next_eval,
+            "next_checkpoint": self.next_checkpoint,
+            "next_log": self.next_log,
+            "env_rng": self.env.rng.bit_generator.state,
+        }
+        (folder / "trainer.json").write_text(json.dumps(state))
+
+    def _resume(self) -> None:
+        folder = self.folder / "checkpoint"
+        self.agent.load_state(folder)
+        state = json.loads((folder / "trainer.json").read_text())
+        self.best = state["best"]
+        self.next_eval = state["next_eval"]
+        self.next_checkpoint = state["next_checkpoint"]
+        self.next_log = state["next_log"]
+        self.env.rng.bit_generator.state = state["env_rng"]
+        log.info("resumed %s at %d transitions", self.folder, self.transitions)
+
+    def _write(self, name: str, row: dict[str, Any]) -> None:
+        path = self.folder / name
+        new = not path.exists()
+        with path.open("a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                writer.writeheader()
+            writer.writerow(row)

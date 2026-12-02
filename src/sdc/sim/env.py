@@ -25,8 +25,8 @@ from sdc.sim.rewards import DriftSettings, RewardWeights
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 
-# reference car for scaling the context inputs (the built-in 1:10 car)
-REF_LENGTH, REF_WIDTH, REF_MASS, REF_SPEED = 0.55, 0.30, 3.5, 8.0
+# reference car for scaling the context inputs (the built-in red car)
+REF_LENGTH, REF_WIDTH, REF_MASS, REF_SPEED = 0.9, 0.5, 9.45, 8.0
 OBS_LIMIT = 5.0  # observations are scaled to about -1..1 and clipped to this
 
 STEER_LEVELS = (-1.0, -0.5, 0.0, 0.5, 1.0)
