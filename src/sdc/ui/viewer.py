@@ -1,6 +1,7 @@
-"""Minimal viewer: watch a policy drive. Track, cars, the focused car's LiDAR and a status line.
+"""Viewer: watch a policy drive. Track, cars, the focused car's LiDAR and a status line.
 
-Keys: space pause, N next track, Tab next car, Esc quit. Menus and the camera come later.
+Mouse: wheel zooms at the cursor, drag pans. Keys: F fit the track, C follow the focused car,
+Tab next car, N next track, space pause, Esc quit.
 """
 
 from __future__ import annotations
@@ -12,18 +13,21 @@ import numpy as np
 import pyglet
 from PIL import Image
 from pyglet import shapes
+from pyglet.math import Mat4, Vec3
 
 from sdc.agents.ddqn import DDQN
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
+from sdc.ui.camera import Camera
 
 BACKGROUND = (32, 34, 38, 255)
 ROAD = (70, 72, 78)
 WALL = (230, 230, 230, 255)
 BEAM = (80, 220, 255)
-MARGIN = 0.05  # of the window, around the track
+WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
+FOLLOW_ZOOM = 4.0  # zoom used when following starts from further out
 
 
 def car_texture(car: Car) -> tuple[pyglet.image.AbstractImage, tuple[float, float, float, float]]:
@@ -62,42 +66,60 @@ class Viewer(pyglet.window.Window):
         pyglet.gl.glClearColor(*(c / 255 for c in BACKGROUND))
         self.label = pyglet.text.Label("", x=12, y=12, color=(220, 220, 220, 255), font_size=12)
         self.laps = np.zeros(env.n)
-        self._layout()
+        self.camera = Camera(self.width, self.height)
+        self._build_track()
+        self.fit()
         pyglet.clock.schedule_interval(self.tick, env.agent_dt)
+        pyglet.clock.schedule_interval(self.animate, 1 / 60)
 
-    # --- world to screen ---
+    # --- camera ---
 
-    def _layout(self) -> None:
+    def fit(self) -> None:
         track = self.env.track
         walls = np.vstack([track.left_wall, track.right_wall])
-        lo, hi = walls.min(axis=0), walls.max(axis=0)
-        w, h = self.get_framebuffer_size()
-        self.px_per_m = min(w / (hi[0] - lo[0]), h / (hi[1] - lo[1])) * (1 - 2 * MARGIN)
-        self.offset = np.array([w, h]) / 2 - (lo + hi) / 2 * self.px_per_m
-        self._build_static()
+        self.camera.fit(walls.min(axis=0), walls.max(axis=0))
+
+    def follow(self, on: bool) -> None:
+        self.camera.following = on
+        if on and self.camera.zoom < FOLLOW_ZOOM:
+            self.camera.zoom_at(FOLLOW_ZOOM / self.camera.zoom, self.width / 2, self.height / 2)
 
     def to_screen(self, points: np.ndarray) -> np.ndarray:
-        return np.asarray(points) * self.px_per_m + self.offset
+        return self.camera.to_screen(points)
 
-    def _build_static(self) -> None:
+    def animate(self, dt: float) -> None:
+        st = self.env.state
+        self.camera.follow(np.array([st.x[self.focus], st.y[self.focus]]), dt)
+
+    def _build_track(self) -> None:
+        """The track in world coordinates (metres); the view matrix places it on screen."""
         track = self.env.track
         self.static = pyglet.graphics.Batch()
-        keep: list[object] = []
         # road: the walkable grid as an image, so it matches what the physics sees exactly
         free = track.free
         rgba = np.zeros((*free.shape, 4), np.uint8)
         rgba[free] = (*ROAD, 255)
         road = pyglet.image.ImageData(free.shape[1], free.shape[0], "RGBA", rgba.tobytes())
-        sprite = pyglet.sprite.Sprite(road, batch=self.static)
-        sprite.position = (*self.to_screen(track.origin), 0)
-        sprite.scale = track.resolution * self.px_per_m
-        keep.append(sprite)
+        self.road = pyglet.sprite.Sprite(road, batch=self.static)
+        self.road.position = (float(track.origin[0]), float(track.origin[1]), 0)
+        self.road.scale = track.resolution
+        self.walls: list[shapes.MultiLine] = []
+        self.walls_scale = 0.0
+
+    def _build_walls(self) -> None:
+        # rebuilt when the zoom changes enough, so lines keep the same thickness on screen
+        track, scale = self.env.track, self.camera.scale
+        for line in self.walls:
+            line.delete()
+        self.walls = []
         for wall in (track.left_wall, track.right_wall):
-            pts = self.to_screen(wall)
-            if track.closed:
-                pts = np.vstack([pts, pts[:1]])
-            keep.append(shapes.MultiLine(*pts.tolist(), thickness=2, color=WALL, batch=self.static))
-        self.static_shapes = keep
+            pts = np.vstack([wall, wall[:1]]) if track.closed else wall
+            self.walls.append(
+                shapes.MultiLine(
+                    *pts.tolist(), thickness=WALL_PX / scale, color=WALL, batch=self.static
+                )
+            )
+        self.walls_scale = scale
 
     # --- loop ---
 
@@ -116,7 +138,16 @@ class Viewer(pyglet.window.Window):
 
     def on_draw(self) -> None:
         self.clear()
+        cam = self.camera
+        if not self.walls or abs(math.log(cam.scale / self.walls_scale)) > 0.1:
+            self._build_walls()
+        # world layer in metres: screen = scale * world + (half window - center * scale)
+        shift = np.array([self.width, self.height]) / 2 - cam.center * cam.scale
+        self.view = Mat4.from_translation(Vec3(float(shift[0]), float(shift[1]), 0)) @ (
+            Mat4.from_scale(Vec3(cam.scale, cam.scale, 1))
+        )
         self.static.draw()
+        self.view = Mat4()
         self._place_cars()
         self.dynamic.draw()
         st = self.env.state
@@ -147,8 +178,8 @@ class Viewer(pyglet.window.Window):
                 x=screen[k, 0],
                 y=screen[k, 1],
                 rotation=90 - math.degrees(st.yaw[k]),  # the image faces up, sprites turn clockwise
-                scale_x=env.params.width * self.px_per_m / bw,
-                scale_y=env.params.length * self.px_per_m / bh,
+                scale_x=env.params.width * self.camera.scale / bw,
+                scale_y=env.params.length * self.camera.scale / bh,
             )
             sprite.opacity = 255 if k == i else 140
 
@@ -163,13 +194,24 @@ class Viewer(pyglet.window.Window):
         elif symbol == key.N:
             self.track_index = (self.track_index + 1) % len(self.tracks)
             self.obs = self.env.reset(track=self.tracks[self.track_index])
-            self._layout()
+            self._build_track()
+            self.fit()
+        elif symbol == key.F:
+            self.fit()
+        elif symbol == key.C:
+            self.follow(not self.camera.following)
         elif symbol == key.ESCAPE:
             self.close()
 
+    def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> None:
+        self.camera.zoom_at(1.15**scroll_y, x, y)
+
+    def on_mouse_drag(self, x: int, y: int, dx: int, dy: int, buttons: int, mods: int) -> None:
+        self.camera.pan(dx, dy)
+
     def on_resize(self, width: int, height: int) -> None:
         super().on_resize(width, height)
-        self._layout()
+        self.camera.resize(width, height)
 
     def frame(self) -> Image.Image:
         """The current window contents."""
@@ -188,6 +230,7 @@ def watch(
     seed: int = 0,
     screenshot: Path | None = None,
     after: float = 5.0,
+    follow: bool = False,
 ) -> None:
     """Open the viewer. With `screenshot`, record for `after` seconds and close: a .gif gets
     the whole clip at 10 frames per second, any other file just the last frame."""
@@ -199,6 +242,7 @@ def watch(
         agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS))
         agent.load_policy(policy)
     viewer = Viewer(env, agent, tracks)
+    viewer.follow(follow)
     if screenshot is not None:
         frames: list[Image.Image] = []
         gif = screenshot.suffix.lower() == ".gif"
