@@ -27,6 +27,7 @@ Message = tuple[str, dict[str, Any]]
 def _work(
     folder: str,
     settings: dict[str, Any] | None,
+    overrides: dict[str, Any],
     messages: Any,
     speed: Any,
     paused: Any,
@@ -45,7 +46,8 @@ def _work(
     try:
         from sdc.training.trainer import Trainer, TrainSettings
 
-        trainer = Trainer(Path(folder), TrainSettings.from_dict(settings) if settings else None)
+        base = TrainSettings.from_dict(settings) if settings else TrainSettings()
+        trainer = Trainer(Path(folder), base.replace(**overrides) if overrides else base)
         trainer.run(stop=stopping.is_set, report=report, pace=pace)
     except Exception as e:
         report("error", {"message": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()})
@@ -53,8 +55,14 @@ def _work(
 
 class LocalTraining:
     def __init__(
-        self, folder: Path, settings: TrainSettings | None = None, speed: float = 1.0
+        self,
+        folder: Path,
+        settings: TrainSettings | None = None,
+        speed: float = 1.0,
+        overrides: dict[str, Any] | None = None,
     ) -> None:
+        """`overrides` change fields of the settings in the child, so the window never has to
+        import the trainer (and TensorFlow) just to build them."""
         self.folder = folder
         ctx = mp.get_context("spawn")  # a clean interpreter: no window, no GL in the child
         self.messages: Any = ctx.Queue(maxsize=512)
@@ -64,6 +72,7 @@ class LocalTraining:
         args = (
             str(folder),
             settings.to_dict() if settings else None,
+            overrides or {},
             self.messages,
             self.speed,
             self.paused,

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from sdc.ui.viewer import Viewer
 
 CAR_COUNTS = (1, 2, 4, 8, 16)
+TRACK_CHOICES = ["generated tracks", "generated + my tracks", "only my tracks"]
 SPEEDS = (1, 4, 0)  # 0 = as fast as it goes
 UI_SCALES = (0.75, 1.0, 1.25, 1.5, 2.0)
 # slider ranges per weight: (max, display format)
@@ -155,6 +156,7 @@ def train_tab(v: Viewer) -> Tab:
         start,
         where,
         Row(paused, Cycle("Speed", ["1x", "4x", "max"], SPEEDS.index(v.speed), set_speed)),
+        Cycle("Train on", TRACK_CHOICES, v.train_tracks_mode, v.set_train_tracks),
         Heading("View"),
         Row(Toggle("Sensors", v.show_sensors, v.set_sensors), follow),
         Cycle(
