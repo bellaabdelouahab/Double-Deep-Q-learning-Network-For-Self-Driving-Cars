@@ -1,10 +1,11 @@
 """One-stroke track drawing (design 5.3). No pyglet here: the viewer feeds it world points.
 
-The mouse leaves control points about CONTROL metres apart. The centre line is a Catmull-Rom
-curve through them, resampled to SPACING, and that smoothed line is what gets validated, since
-smoothing moves it. A point that would fold the walls or run into another part of the track is
-refused; the stroke waits until the cursor is somewhere valid again, and the join to there is
-checked as part of the same curve.
+The pen leaves control points CONTROL metres apart and steers towards the mouse like a car,
+never turning tighter than the width allows, so bends can't fold the walls. The centre line is
+a Catmull-Rom curve through the controls, resampled to SPACING; that smoothed line is checked
+for running into another part of the track. The pen goes as far as it can, and if it has boxed
+itself in it takes back a few metres and goes round. Closing joins the end to the start along a
+curve, redrawing the end if the join would otherwise bend too tight.
 """
 
 from __future__ import annotations
@@ -23,6 +24,11 @@ PAUSE = 0.3  # seconds the mouse rests for an undo checkpoint
 UNDO_LENGTH = 2.0  # metres of stroke per undo step at most
 WIDTH_RANGE = (0.8, 4.0)
 MIN_CLOSED_LENGTH = 8.0  # metres; shorter loops can't be driven
+TURN_MARGIN = 1.6  # the pen's tightest bend, relative to the fold limit of half the width
+MAX_STEPS = 400  # pen steps per mouse move
+LAZY = 1.2  # metres the pen trails the mouse, which smooths out a shaky hand
+BACKTRACK = 6  # control points the pen may take back to get out of a dead end
+CLOSE_TRIM = 10.0  # metres of the end that closing may redraw to find a smooth join
 
 
 @dataclass
@@ -40,6 +46,7 @@ class Stroke:
     closed: bool = False
     cursor: tuple[float, float] | None = None  # last refused point, drawn red
     problems: list[TrackProblem] = field(default_factory=list)
+    close_error: str = ""  # why the last close() didn't work
     checkpoints: list[int] = field(default_factory=lambda: [0])  # control counts to undo to
     redo_stack: list[tuple[list[tuple[float, float]], list[float]]] = field(default_factory=list)
     _rested_at: float = 0.0
@@ -51,7 +58,12 @@ class Stroke:
         self.width = float(np.clip(width, *WIDTH_RANGE))
 
     def add(self, x: float, y: float, now: float = 0.0) -> bool:
-        """Extend the stroke towards (x, y). False when refused (the preview shows it red)."""
+        """Steer the stroke towards (x, y). False when it can't move (the preview shows red).
+
+        The pen drives like a car: it moves CONTROL at a time and turns towards the mouse no
+        tighter than the width allows, so a sharp flick becomes the tightest legal arc instead
+        of a fold. Only running into the track stops it; it goes as far as it can.
+        """
         if self.closed:
             return False
         p = (float(x), float(y))
@@ -59,37 +71,86 @@ class Stroke:
             # back at the start: nothing more to draw, close() joins it
             self.cursor, self.problems = None, []
             return True
-        if self.controls:
-            last = np.array(self.controls[-1])
-            gap = float(np.hypot(*(np.array(p) - last)))
-            if gap < CONTROL:
-                self._rest(now)
-                return True
-            # a fast mouse leaves gaps; fill them so the joining segment is checked too
-            steps = math.ceil(gap / CONTROL)
-            new = [tuple(last + (np.array(p) - last) * k / steps) for k in range(1, steps + 1)]
+        if not self.controls:
+            self.controls, self.widths = [p], [self.width]
+            self._moved_at = now
+            return True
+        target = np.array(p)
+        base = len(self.controls)
+        new = self._steer(base, target)
+        if not new:
+            self._rest(now)
+            return True
+        self.close_error = ""
+        # the longest part of the move that's valid; usually all of it
+        keep = len(new)
+        problems = blocked = self._problems(base, new)
+        while problems and keep:
+            keep //= 2
+            problems = self._problems(base, new[:keep]) if keep else []
+        if not keep:
+            # boxed in: take back a little of the line and go round from there instead
+            for back in range(1, min(BACKTRACK, base - 1) + 1):
+                retry = self._steer(base - back, target)
+                if retry and not self._problems(base - back, retry):
+                    base, new, keep = base - back, retry, len(retry)
+                    break
+        if keep < len(new):
+            self.cursor, self.problems = p, blocked
         else:
-            new = [p]
-        controls = self.controls + [(float(a), float(b)) for a, b in new]
-        widths = self.widths + [self.width] * len(new)
-        curve = smooth(controls, widths, closed=False)
-        problems = []
-        if curve is not None:
-            # only the end can have changed: the new points plus the spline's reach back
-            along = geo.cumulative_length(curve.points, closed=False)
-            changed = along[-1] - (len(new) + 3) * CONTROL
-            start = int(np.searchsorted(along, max(changed, 0.0)))
-            problems = find_problems(curve.points, curve.widths, closed=False, start=start)
-        if problems:
-            self.cursor, self.problems = p, problems
+            self.cursor, self.problems = None, []
+        if not keep:
             return False
-        self.controls, self.widths = controls, widths
-        self.cursor, self.problems = None, []
+        self.controls = self.controls[:base] + new[:keep]
+        self.widths = self.widths[:base] + [self.width] * keep
+        self.checkpoints = [c for c in self.checkpoints if c <= base]
         self.redo_stack.clear()
         self._moved_at = now
         if self.length_since(self.checkpoints[-1]) >= UNDO_LENGTH:
             self.checkpoints.append(len(self.controls))
-        return True
+        return keep == len(new)
+
+    def min_radius(self) -> float:
+        """Tightest bend the pen makes: the inner wall needs width / 2, plus some room."""
+        return self.width / 2 * TURN_MARGIN
+
+    def _steer(self, base: int, target: np.ndarray) -> list[tuple[float, float]]:
+        """Pen steps from control `base - 1` towards the target."""
+        pen = np.array(self.controls[base - 1])
+        if base > 1:
+            d = pen - np.array(self.controls[base - 2])
+            heading = math.atan2(d[1], d[0])
+        else:
+            d = target - pen
+            heading = math.atan2(d[1], d[0])  # the first move sets the direction
+        radius = self.min_radius()
+        max_turn = 2 * math.asin(min(1.0, CONTROL / (2 * radius)))
+        new: list[tuple[float, float]] = []
+        while float(np.hypot(*(target - pen))) >= LAZY + CONTROL and len(new) < MAX_STEPS:
+            d = target - pen
+            want = (math.atan2(d[1], d[0]) - heading + math.pi) % (2 * math.pi) - math.pi
+            # inside the tightest circle on that side the pen could only go round in circles:
+            # wait there until the mouse moves somewhere it can reach
+            side = math.copysign(1.0, want)
+            centre = pen + radius * side * np.array([-math.sin(heading), math.cos(heading)])
+            if float(np.hypot(*(target - centre))) < radius:
+                break
+            turn = float(np.clip(want, -max_turn, max_turn))
+            heading += turn
+            pen = pen + CONTROL * np.array([math.cos(heading), math.sin(heading)])
+            new.append((float(pen[0]), float(pen[1])))
+        return new
+
+    def _problems(self, base: int, new: list[tuple[float, float]]) -> list[TrackProblem]:
+        controls = self.controls[:base] + new
+        widths = self.widths[:base] + [self.width] * len(new)
+        curve = smooth(controls, widths, closed=False)
+        if curve is None:
+            return []
+        # only the end can have changed: the new points plus the spline's reach back
+        along = geo.cumulative_length(curve.points, closed=False)
+        start = int(np.searchsorted(along, max(along[-1] - (len(new) + 3) * CONTROL, 0.0)))
+        return find_problems(curve.points, curve.widths, closed=False, start=start)
 
     def _rest(self, now: float) -> None:
         # the mouse stayed put long enough: undo comes back to here
@@ -113,35 +174,59 @@ class Stroke:
         return bool(np.hypot(x - self.controls[0][0], y - self.controls[0][1]) < snap)
 
     def close(self) -> bool:
-        """Join the end to the start. Refused if the loop is too short or the join is invalid."""
-        if self.closed or len(self.controls) < 4:
+        """Join the end to the start from wherever the end is.
+
+        The join is a curve leaving the end and meeting the start in their own directions. If
+        that bends too tight, the last few metres are redrawn as part of a longer, gentler join.
+        """
+        self.close_error = ""
+        if self.closed:
             return False
-        controls = list(self.controls)
-        if self.near_start(*controls[-1]):
-            controls.pop()  # the last point sits on the start; the loop joins there
-        widths = self.widths[: len(controls)]
-        # bridge the gap at control spacing (or the spline loops there), along a curve that
-        # leaves the end and meets the start in their own directions, so the join has no kink
+        if self.length_since(0) < MIN_CLOSED_LENGTH:
+            self.close_error = f"too short to close: a loop needs {MIN_CLOSED_LENGTH:.0f} m"
+            return False
+        trim = 0
+        while len(self.controls) - trim >= 4 and trim * CONTROL <= CLOSE_TRIM:
+            joined = None
+            for swing in (1.0, 1.6, 2.2):  # wider swings make room for a sharper change
+                joined = joined or self._join(len(self.controls) - trim, swing)
+            if joined is not None:
+                self.controls, self.widths = joined
+                self.closed, self.problems, self.cursor = True, [], None
+                self.checkpoints.append(len(self.controls))
+                return True
+            trim += 1
+        kinds = {p.kind for p in self.problems}
+        self.close_error = (
+            "can't close: the join would cross the track"
+            if "overlap" in kinds
+            else "can't close: come back more in line with the start"
+        )
+        return False
+
+    def _join(
+        self, keep: int, swing: float = 1.0
+    ) -> tuple[list[tuple[float, float]], list[float]] | None:
+        controls, widths = self.controls[:keep], self.widths[:keep]
+        if self.near_start(*controls[-1]) and keep == len(self.controls):
+            controls, widths = controls[:-1], widths[:-1]  # it sits on the start already
         ctrl = np.array(controls)
         last, first = ctrl[-1], ctrl[0]
         gap = float(np.hypot(*(first - last)))
-        steps = math.ceil(gap / CONTROL)
         out_dir, in_dir = unit(ctrl[-1] - ctrl[-2]), unit(ctrl[1] - ctrl[0])
-        for k in range(1, steps):
-            a, b = hermite(last, out_dir * gap, first, in_dir * gap, k / steps)
-            controls.append((float(a), float(b)))
-            widths.append(widths[-1])
+        reach = gap * swing
+        steps = math.ceil(gap * (1 + swing) / 2 / CONTROL)  # roughly the curve's length
+        bridge = [
+            hermite(last, out_dir * reach, first, in_dir * reach, k / steps)
+            for k in range(1, steps)
+        ]
+        controls = controls + [(float(a), float(b)) for a, b in bridge]
+        widths = widths + [widths[-1]] * len(bridge)
         curve = smooth(controls, widths, closed=True)
-        if curve is None or geo.total_length(curve.points, True) < MIN_CLOSED_LENGTH:
-            return False
-        problems = find_problems(curve.points, curve.widths, closed=True)
-        if problems:
-            self.problems = problems
-            return False
-        self.controls, self.widths = controls, widths
-        self.closed, self.problems = True, []
-        self.checkpoints.append(len(self.controls))
-        return True
+        if curve is None:
+            return None
+        self.problems = find_problems(curve.points, curve.widths, closed=True)
+        return None if self.problems else (controls, widths)
 
     # --- undo ---
 

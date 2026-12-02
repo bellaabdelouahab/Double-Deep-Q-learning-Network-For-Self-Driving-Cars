@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyglet
@@ -21,7 +21,6 @@ from PIL import Image
 from pyglet import shapes
 from pyglet.math import Mat4, Vec3
 
-from sdc.agents.ddqn import DDQN, DDQNSettings
 from sdc.paths import ensure_dir, runs_dir, tracks_dir
 from sdc.settings import SettingsError
 from sdc.sim import rewards
@@ -31,7 +30,6 @@ from sdc.sim.rewards import RewardWeights
 from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
 from sdc.training.demos import DemoRecorder
-from sdc.training.trainer import TrainSettings
 from sdc.ui.camera import Camera
 from sdc.ui.draw_tool import DrawTool
 from sdc.ui.drive import Keys, Steering
@@ -42,6 +40,10 @@ from sdc.ui.panels import tabs
 from sdc.ui.scene import Scene
 from sdc.ui.training import LocalTraining
 from sdc.ui.widgets import PAD, Box, Label
+
+if TYPE_CHECKING:  # TensorFlow takes seconds to load; driving and drawing don't need it
+    from sdc.agents.ddqn import DDQN
+    from sdc.training.trainer import TrainSettings
 
 BACKGROUND = (32, 34, 38, 255)
 ROAD = (70, 72, 78)
@@ -665,6 +667,8 @@ def watch(
     env = BatchedEnv(car, tracks[0], EnvSettings(cars=cars), seed=seed)
     agent = None
     if policy is not None:
+        from sdc.agents.ddqn import DDQN, DDQNSettings
+
         playing = DDQNSettings(batch_size=1, replay_size=1)  # no learning, no replay memory
         agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
         agent.load_policy(policy)
