@@ -123,9 +123,9 @@ def _grip(
     p: np.ndarray,
     dt: float,
 ) -> None:
-    lr, wheelbase, max_steer, max_steer_rate = p[0], p[1], p[2], p[3]
-    max_speed, max_reverse, max_accel, max_brake = p[4], p[5], p[6], p[7]
     for i in range(x.shape[0]):
+        lr, wheelbase, max_steer, max_steer_rate = p[i, 0], p[i, 1], p[i, 2], p[i, 3]
+        max_speed, max_reverse, max_accel, max_brake = p[i, 4], p[i, 5], p[i, 6], p[i, 7]
         # steering moves towards its target at a limited rate, like a servo
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
@@ -187,9 +187,16 @@ def step_grip(state: CarState, controls: Controls, p: CarParams | np.ndarray, dt
         np.asarray(controls.steer, dtype=np.float64),
         np.asarray(controls.throttle, dtype=np.float64),
         np.asarray(controls.handbrake, dtype=np.float64),
-        packed,
+        per_car(packed, len(state)),
         dt,
     )
+
+
+def per_car(packed: np.ndarray, n: int) -> np.ndarray:
+    """Packed parameters as one row per car: (k,) is shared by all, (n, k) given per car."""
+    if packed.ndim == 2:
+        return packed
+    return np.ascontiguousarray(np.broadcast_to(packed, (n, len(packed))))
 
 
 @njit(cache=True)
@@ -212,13 +219,13 @@ def _drift(
     p: np.ndarray,
     dt: float,
 ) -> None:
-    lf, lr, wheelbase, mass, inertia = p[0], p[1], p[2], p[3], p[4]
-    mu, tyre_b, tyre_c = p[5], p[6], p[7]
-    max_steer, max_steer_rate, max_speed, max_reverse = p[8], p[9], p[10], p[11]
-    max_accel, max_brake, blend = p[12], p[13], p[14]
-    load_f = mass * GRAVITY * lr / wheelbase  # static split by the centre of gravity
-    load_r = mass * GRAVITY * lf / wheelbase
     for i in range(x.shape[0]):
+        lf, lr, wheelbase, mass, inertia = p[i, 0], p[i, 1], p[i, 2], p[i, 3], p[i, 4]
+        mu, tyre_b, tyre_c = p[i, 5], p[i, 6], p[i, 7]
+        max_steer, max_steer_rate, max_speed, max_reverse = p[i, 8], p[i, 9], p[i, 10], p[i, 11]
+        max_accel, max_brake, blend = p[i, 12], p[i, 13], p[i, 14]
+        load_f = mass * GRAVITY * lr / wheelbase  # static split by the centre of gravity
+        load_r = mass * GRAVITY * lf / wheelbase
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
         steer[i] += min(max(target - steer[i], -step), step)
@@ -314,7 +321,8 @@ def drift_params(p: CarParams, blend_speed: float) -> np.ndarray:
 
 
 def step_drift(state: CarState, controls: Controls, packed: np.ndarray, dt: float) -> None:
-    """Advance the drift model by `dt` seconds. `packed` comes from `drift_params`."""
+    """Advance the drift model by `dt` seconds. `packed` comes from `drift_params`, one row
+    for all cars or one per car."""
     _drift(
         state.x,
         state.y,
@@ -326,7 +334,7 @@ def step_drift(state: CarState, controls: Controls, packed: np.ndarray, dt: floa
         np.asarray(controls.steer, dtype=np.float64),
         np.asarray(controls.throttle, dtype=np.float64),
         np.asarray(controls.handbrake, dtype=np.float64),
-        packed,
+        per_car(packed, len(state)),
         dt,
     )
 
