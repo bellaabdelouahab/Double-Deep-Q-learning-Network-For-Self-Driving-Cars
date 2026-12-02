@@ -35,7 +35,7 @@ experiments so they don't mix with the user's own runs.
 | 3: DDQN + trainer | done; stable enough (below), churn remains |
 | 4: interface | done: bottom menu, training from the UI, demos, chase camera, steering sliders |
 | 5: track editor | done; 5b (train on drawn tracks) is in the PR that added this file |
-| 6: drift physics + SAC | next, once training is stable (the user's call) |
+| 6: drift physics + SAC | done: dynamic bicycle with Pacejka tyres, `algorithm: "sac"` in the trainer |
 | 7-11: library, cloud, generalist, hardening, ROS | later |
 
 ## Current work: stable DDQN training
@@ -94,8 +94,11 @@ the limit. Beyond that needs the simulation on the GPU too (JAX), a design decis
   policy is loaded; training runs in a child process and gets settings changes as `overrides`.
 - **Checkpoints are swapped in whole** (`checkpoint.new` -> `checkpoint`), so killing a run
   never leaves a broken one. Stop training interrupts evaluation, and kills after 60 s.
-- **The car's physics is grip only.** Tyres never slide, so the `drift` reward weight does
-  nothing yet; that's Phase 6.
+- **Two physics models.** `drift: false` is the kinematic grip model; `drift: true` the
+  dynamic bicycle (`step_drift`), which blends into the grip model below ~blend speed and in
+  reverse, so parking and slow turns behave the same in both.
+- **SAC is chosen per run** (`"algorithm": "sac"`, settings under `"sac"`); the default is
+  still DDQN. `agents/policy.load_player` tells a saved policy's kind from its output size.
 - **pyglet:** draw-group orders are shared across a batch, so panel backgrounds use negative
   orders. Labels use `dpi=96`.
 - **Track drawing** (`ui/editor.py`): the pen steers like a car with a minimum radius of

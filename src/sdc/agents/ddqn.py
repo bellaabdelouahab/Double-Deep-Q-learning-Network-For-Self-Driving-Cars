@@ -174,6 +174,8 @@ def q_network(inputs: int, actions: int, hidden: tuple[int, ...]) -> keras.Model
 
 
 class DDQN:
+    STATS: tuple[str, ...] = ("loss", "q")
+
     def __init__(
         self,
         obs_size: int,
@@ -219,6 +221,11 @@ class DDQN:
         eps = self.settings.epsilon_eval if deterministic else self.epsilon
         explore = self.rng.random(len(greedy)) < eps
         return np.where(explore, self.rng.integers(self.actions, size=len(greedy)), greedy)
+
+    def env_actions(self, action: np.ndarray) -> np.ndarray:
+        from sdc.sim.env import DISCRETE_ACTIONS
+
+        return DISCRETE_ACTIONS[action]
 
     def add(self, batch: Transitions) -> None:
         """Add one step of every car, in the same car order each time."""
