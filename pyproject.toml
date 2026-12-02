@@ -15,8 +15,10 @@ dependencies = [
     "numpy>=1.26",
     "pillow>=10.0",
     "platformdirs>=4.2",
+    "pyglet>=2.1",
     "scikit-image>=0.22",
     "scipy>=1.11",
+    "tensorflow>=2.18",
 ]
 
 [project.scripts]
@@ -39,6 +41,7 @@ target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
+allowed-confusables = ["γ"]  # maths in agent docstrings
 select = [
     "E", "W",   # pycodestyle
     "F",        # pyflakes
@@ -63,12 +66,16 @@ files = ["src"]
 strict = true
 # numpy arithmetic is often typed as Any; wrapping every expression in casts isn't worth it
 warn_return_any = false
-untyped_calls_exclude = ["skimage"]
+untyped_calls_exclude = ["skimage", "pyglet"]
 
 [[tool.mypy.overrides]]
 module = ["scipy.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["skimage.*", "stable_baselines3.*"]
+module = ["skimage.*", "stable_baselines3.*", "keras.*", "tensorflow.*", "pyglet.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["sdc.ui.*"]
+disallow_subclassing_any = false  # pyglet has no type hints

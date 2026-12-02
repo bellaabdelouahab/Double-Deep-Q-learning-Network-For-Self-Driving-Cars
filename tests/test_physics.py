@@ -149,12 +149,12 @@ def place(xs, yaw=math.pi / 2):
 
 
 def test_crash_detection_against_the_outer_wall(ring, samples):
-    # the car sits across the track (it faces +y at x≈10), half its width is 0.15 m
-    state = place([10.0, 10.7, 10.95, 9.05, 9.3])
+    # the car sits across the track (it faces +y at x≈10), half its width is 0.25 m
+    state = place([10.0, 10.6, 10.8, 9.2, 9.4])
     assert crashed(ring, samples, state).tolist() == [False, False, True, True, False]
 
 
 def test_crash_uses_the_real_outline(ring, samples):
-    # facing the wall: the nose (0.275 m ahead) hits first, not the 0.15 m half width
-    state = place([10.8, 10.65], yaw=0.0)
+    # facing the wall: the nose (0.45 m ahead) hits first, not the 0.25 m half width
+    state = place([10.6, 10.45], yaw=0.0)
     assert crashed(ring, samples, state).tolist() == [True, False]

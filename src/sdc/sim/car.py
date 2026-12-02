@@ -20,7 +20,7 @@ from sdc import geometry as geo
 from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
 
-MASS_PER_AREA = 21.0  # kg per m² of footprint, about right for a 1:10 RC car
+MASS_PER_AREA = 21.0  # kg per m² of footprint, about right for a large (1:5) RC car
 MAX_FOOTPRINT_VERTICES = 24
 
 BUILTIN_CARS = Path(str(files("sdc") / "assets" / "cars"))
@@ -40,8 +40,8 @@ class CarProfile(Settings):
     id: str
     image: str = "car.png"
     image_forward: Literal["up", "right"] = "up"  # which way the car points in the image
-    length: float = 0.55
-    width: float = 0.30
+    length: float = 0.9
+    width: float = 0.5
     wheelbase: float | None = None  # null = 60% of length
     cg_to_front: float | None = None  # centre of gravity to front axle; null = 48% of wheelbase
     mass: float | None = None  # null = from footprint area

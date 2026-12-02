@@ -31,7 +31,8 @@ class TrackGenSettings(Settings):
     points: tuple[int, int] = (10, 20)
     detail_passes: int = 2  # rounds of splitting edges
     complexity: float = 0.45  # how far midpoints move, as a fraction of the edge length
-    smoothing: float = 1.5  # blur along the outline, metres; bigger = rounder corners
+    smoothing: float = 3.0  # blur along the outline, metres; bigger = rounder corners
+    min_radius: float = 2.0  # tightest bend allowed; the built-in car can turn in about 1.25 m
     width: tuple[float, float] = (1.4, 2.4)
     width_waves: int = 3  # how many times the width narrows and widens per lap
     spacing: float = 0.25
@@ -46,6 +47,8 @@ class TrackGenSettings(Settings):
             raise SettingsError("complexity must be in [0, 1)")
         if not 0 < self.width[0] <= self.width[1]:
             raise SettingsError("width must be (min, max) with 0 < min <= max")
+        if self.min_radius < 0:
+            raise SettingsError("min_radius can't be negative")
 
 
 def generate(
@@ -55,6 +58,8 @@ def generate(
     cfg = settings or TrackGenSettings()
     for _ in range(cfg.max_attempts):
         line = _smooth(_control_polygon(rng, cfg), cfg)
+        if np.abs(geo.curvature(line, closed=True)).max() * cfg.min_radius > 1:
+            continue
 
         frac = geo.cumulative_length(line, closed=True)[:-1] / geo.total_length(line, True)
         lo, hi = cfg.width

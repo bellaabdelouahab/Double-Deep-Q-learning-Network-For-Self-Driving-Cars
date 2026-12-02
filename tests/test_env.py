@@ -191,7 +191,7 @@ def test_open_track_finishes():
         if out.terminated[0]:
             break
     assert out.end[0] == End.FINISHED
-    assert out.episode_progress[0] == pytest.approx(6.0 - 2 * 0.55, abs=0.15)
+    assert out.episode_progress[0] == pytest.approx(6.0 - 2 * 0.9, abs=0.15)
 
 
 def test_same_seed_same_episode(car, pool):

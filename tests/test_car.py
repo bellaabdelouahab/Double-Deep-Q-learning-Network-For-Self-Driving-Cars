@@ -16,11 +16,11 @@ def test_builtin_car_outline_follows_the_image():
     fp = car.footprint
     assert 8 <= len(fp) <= 24
     assert geo.polygon_area(fp) > 0  # counter-clockwise
-    assert fp[:, 0].min() == pytest.approx(-0.275, abs=0.01)
-    assert fp[:, 0].max() == pytest.approx(0.275, abs=0.01)
-    assert fp[:, 1].max() == pytest.approx(0.15, abs=0.01)
+    assert fp[:, 0].min() == pytest.approx(-0.45, abs=0.01)
+    assert fp[:, 0].max() == pytest.approx(0.45, abs=0.01)
+    assert fp[:, 1].max() == pytest.approx(0.25, abs=0.01)
     # the mirrors stick out, so the outline is clearly not a box or a convex hull
-    assert geo.polygon_area(fp) < 0.9 * 0.55 * 0.30
+    assert geo.polygon_area(fp) < 0.9 * 0.9 * 0.5
     assert geo.polygon_area(fp) < 0.97 * ConvexHull(fp).volume
 
 
@@ -41,7 +41,7 @@ def test_explicit_params_win():
 
 
 def test_resizing_scales_the_car():
-    small = CarProfile(id="c").params()
+    small = CarProfile(id="c", length=0.55, width=0.3).params()
     big = CarProfile(id="c", length=1.1, width=0.6).params()
     assert big.wheelbase == pytest.approx(2 * small.wheelbase)
     assert big.mass == pytest.approx(4 * small.mass)
@@ -51,7 +51,7 @@ def test_resizing_scales_the_car():
     "bad",
     [
         {"length": 0},
-        {"wheelbase": 0.9},
+        {"wheelbase": 1.5},
         {"max_steer_deg": 70},
         {"footprint_alpha": 1.0},
         {"footprint": [(0, 0), (1, 0)]},

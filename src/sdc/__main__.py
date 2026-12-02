@@ -14,10 +14,40 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("info", help="show version and data folder")
+    train = commands.add_parser("train", help="train an agent headless")
+    train.add_argument("run", help="run name (a folder under the data folder's runs/)")
+    train.add_argument("--transitions", type=int, help="stop after this many in total")
+    train.add_argument("--settings", help="TrainSettings JSON file to start from")
+    view = commands.add_parser("view", help="watch a trained policy drive")
+    view.add_argument("run", nargs="?", help="run name; without it the cars just sit there")
+    view.add_argument("--cars", type=int, default=8)
+    view.add_argument("--screenshot", help="save a frame (or a clip, for .gif) and quit")
+    view.add_argument("--after", type=float, default=5.0, help="seconds to run before saving")
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
     return parser
+
+
+def train(run: str, transitions: int | None, settings_file: str | None) -> None:
+    from sdc.paths import runs_dir
+    from sdc.training.trainer import Trainer, TrainSettings
+
+    folder = runs_dir() / run
+    settings = None
+    if not (folder / "settings.json").exists():
+        settings = TrainSettings.load(settings_file) if settings_file else TrainSettings()
+        if transitions:
+            settings = settings.replace(transitions=transitions)
+    trainer = Trainer(folder, settings)
+    if transitions and transitions != trainer.settings.transitions:
+        print(f"run {run} already exists, continuing to its {trainer.settings.transitions:,}")
+    print(f"training {run} in {folder}")
+    try:
+        trainer.run()
+    except KeyboardInterrupt:
+        trainer.checkpoint()
+        print(f"stopped at {trainer.transitions:,} transitions, checkpoint saved")
 
 
 def bench(cars: int, seconds: float) -> None:
@@ -51,7 +81,18 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
     # the app and the trainer get their own commands in later phases
-    if args.command == "bench":
+    if args.command == "train":
+        train(args.run, args.transitions, args.settings)
+    elif args.command == "view":
+        from pathlib import Path
+
+        from sdc.paths import runs_dir
+        from sdc.ui.viewer import watch
+
+        policy = runs_dir() / args.run / "best.keras" if args.run else None
+        shot = Path(args.screenshot) if args.screenshot else None
+        watch(policy, cars=args.cars, screenshot=shot, after=args.after)
+    elif args.command == "bench":
         bench(args.cars, args.seconds)
     elif args.command in (None, "info"):
         print(f"sdc {__version__}")

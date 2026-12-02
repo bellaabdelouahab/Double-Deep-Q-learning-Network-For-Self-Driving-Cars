@@ -117,7 +117,7 @@ Context sampling and curriculum live in `training/`, not in the simulator. Runs,
 | Angles | radians internally, degrees in the UI |
 | Frame | x forward, y left, yaw counter-clockwise from +x |
 | Map | occupancy grid stored with its resolution, default 0.05 m per cell (a common SLAM default) |
-| Default car scale | 1:10 RC car (similar size to F1TENTH), so sim numbers transfer to hardware |
+| Default car | 0.9 m × 0.5 m (a large 1:5 RC car); every size is a car setting, so a measured real car can be used instead |
 
 The screen never defines the world. A track is the same size in metres on every monitor; only the camera changes (section 12).
 
@@ -167,7 +167,7 @@ The centre line is the source of truth. The grid and distance field are derived 
 
 ### 5.4 Random tracks
 
-`track_gen.py` makes closed tracks from the convex hull of random points with their edges pushed in and out, smoothed along the outline, with random widths, then validated with the same rules as hand drawing. Generated tracks go into a cached pool, so training picks from the pool and never rasterises a track per episode. Training uses generated tracks from the start (section 9.8).
+`track_gen.py` makes closed tracks from the convex hull of random points with their edges pushed in and out, smoothed along the outline, with random widths, then validated with the same rules as hand drawing, plus a minimum bend radius (default 2 m) so every corner is drivable. Generated tracks go into a cached pool, so training picks from the pool and never rasterises a track per episode. Training uses generated tracks from the start (section 9.8).
 
 ## 6. Car
 
@@ -180,11 +180,11 @@ The centre line is the source of truth. The grid and distance field are derived 
   "schema": 1,
   "id": "rc-red",
   "image": "car.png",
-  "length": 0.55,
-  "width": 0.30,
+  "length": 0.9,
+  "width": 0.5,
   "wheelbase": 0.33,
   "cg_to_front": 0.16,
-  "mass": 3.5,
+  "mass": 9.45,
   "yaw_inertia": "auto",
   "max_steer_deg": 24,
   "max_steer_rate_deg_s": 400,
@@ -379,6 +379,7 @@ Each algorithm is a single readable file containing its settings, network, repla
 
 **`ddqn.py`: Double DQN (van Hasselt et al., 2015)**
 - Target (paper eq. 4): `y = r + γ · Q_target(s', argmax_a Q_online(s', a)) · (1 − terminated)`.
+- Optional n-step returns (`n_step`, as in Rainbow): `r` is the discounted sum of the next n rewards and `γ` becomes `γⁿ`, cut short at an episode end. The terms are summed the same way, so relabelling stays exact. Default 1: uncorrected n-step learned slower in our runs (0.38 vs 1.36 laps after 400k transitions).
 - Hard target copy every 2,000 gradient updates (setting).
 - ε falls linearly from 1.0 to 0.01 over a set number of transitions; evaluation uses ε = 0.001, as in the paper's tuned version. ε exists only in this agent.
 - Huber loss, Adam, gradient clipping.
