@@ -131,6 +131,11 @@ class BatchedEnv:
 
     # --- public ---
 
+    def set_rewards(self, weights: RewardWeights) -> None:
+        """Change the reward weights mid-run; the context (what the policy sees) follows."""
+        self.weights = weights.vector()
+        self._context = self._make_context()
+
     @property
     def context(self) -> Array:
         """Settings the model is conditioned on, (cars, context_size)."""
