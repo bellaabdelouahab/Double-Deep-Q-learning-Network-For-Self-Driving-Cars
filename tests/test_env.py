@@ -10,7 +10,7 @@ from sdc.sim.adapters import GymEnv
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.lidar import Lidar, LidarSettings, beam_angles
-from sdc.sim.physics import CarState
+from sdc.sim.physics import CarState, rear_slip_angle
 from sdc.sim.rewards import DriftSettings, RewardWeights
 from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
@@ -312,3 +312,26 @@ def test_drift_mode_pays_for_a_slide(car, ring):
     for k in range(40):
         out = still.step([[0.0, 1.0, 0.0]] if k < 25 else [[0.6, 0.6, 1.0]])
         assert out.terms[0, rewards.DRIFT] == 0
+
+
+def test_a_patch_makes_a_drifting_car_slide():
+    from sdc.sim.surface import SurfaceSettings
+
+    track = TrackPool(1, seed=3).tracks[0]
+    slides = []
+    for surface in (SurfaceSettings(), SurfaceSettings(patches_per_10m=0.1, grip=(0.3, 0.3))):
+        env = BatchedEnv(
+            Car.builtin(),
+            track,
+            EnvSettings(cars=1, drift=True, random_start=False, surface=surface),
+            seed=0,
+        )
+        env.reset()
+        if len(env.patches):  # put the only patch under the car
+            env.patches[0, :3] = [env.state.x[0], env.state.y[0], 50.0]
+        slip = 0.0
+        for k in range(40):
+            env.step(np.array([[0.6 * (k > 20), 1.0, 0.0]]))
+            slip = max(slip, abs(float(rear_slip_angle(env.state, env.params)[0])))
+        slides.append(slip)
+    assert slides[1] > 2 * slides[0]

@@ -6,10 +6,12 @@ rear slip angle is always zero.
 Drift model (drift on): dynamic bicycle. Each axle's sideways force follows a simplified
 Pacejka curve, F = mu N sin(C atan(B alpha)), which grows with slip, peaks and falls, so the
 rear can break loose. Drive and brake forces share each tyre's grip with the sideways force
-(friction circle). The handbrake locks the rear wheels: a locked wheel slides, and all its grip
-goes into friction against the direction it slides in, so the rear swings out. Normal loads are
-static. Below the blend speed, and in reverse, it blends into the grip model, where the slip
-angles are meaningless and the dynamic equations get stiff.
+(friction circle), and the axle loads shift with acceleration (load transfer). The handbrake
+pulls the rear wheels back in proportion; once that beats their grip they lock, and a locked
+wheel spends all its grip on friction against the direction it slides in, so the rear swings
+out. Tyres build slip over a relaxation length, and the motor follows the throttle with a lag.
+Below the blend speed, and in reverse, it blends into the grip model, where the slip angles are
+meaningless and the dynamic equations get stiff.
 """
 
 from __future__ import annotations
@@ -37,6 +39,9 @@ class CarState:
     vy: Array  # sideways speed in the car frame, positive = left
     yaw_rate: Array
     steer: Array  # actual front wheel angle, rad
+    drive: Array  # throttle as the motor delivers it, following the command with a lag
+    slip_f: Array  # front and rear slip angles the tyres have built up (relaxation), rad
+    slip_r: Array
 
     @classmethod
     def zeros(cls, n: int) -> CarState:
@@ -59,7 +64,7 @@ class CarState:
     def reset(self, mask: np.ndarray, x: Array, y: Array, yaw: Array) -> None:
         """Put the masked cars at new poses, standing still."""
         self.x[mask], self.y[mask], self.yaw[mask] = x, y, yaw
-        for name in ("vx", "vy", "yaw_rate", "steer"):
+        for name in ("vx", "vy", "yaw_rate", "steer", "drive", "slip_f", "slip_r"):
             getattr(self, name)[mask] = 0.0
 
 
@@ -67,7 +72,7 @@ class CarState:
 class Controls:
     steer: Array  # -1..1, target steering as a fraction of max, positive = left
     throttle: Array  # -1..1, negative brakes and then reverses
-    handbrake: Array  # 0..1
+    handbrake: Array  # 0..1, how hard it is pulled
 
     @classmethod
     def zeros(cls, n: int) -> Controls:
@@ -86,6 +91,7 @@ def accel_along_path(
     max_reverse_speed: float,
     max_accel: float,
     max_brake: float,
+    drag: float,
 ) -> float:
     """Acceleration along the direction of travel, before the stop/limit clamps."""
     throttle = min(max(throttle, -1.0), 1.0)
@@ -105,7 +111,13 @@ def accel_along_path(
     # in the grip model the handbrake is just a rear brake
     direction = (speed > 0) - (speed < 0)
     accel -= direction * min(max(handbrake, 0.0), 1.0) * 0.5 * max_brake
-    return accel - ROLLING_DRAG * speed
+    return accel - ROLLING_DRAG * speed - drag * speed * abs(speed)
+
+
+@njit(cache=True)
+def _follow(value: float, target: float, rate: float) -> float:
+    """One step of a first-order lag; `rate` is dt over the time constant."""
+    return value + (target - value) * min(rate, 1.0)
 
 
 @njit(cache=True)
@@ -117,6 +129,7 @@ def _grip(
     vy: np.ndarray,
     yaw_rate: np.ndarray,
     steer: np.ndarray,
+    drive: np.ndarray,
     steer_in: np.ndarray,
     throttle: np.ndarray,
     handbrake: np.ndarray,
@@ -126,6 +139,8 @@ def _grip(
     for i in range(x.shape[0]):
         lr, wheelbase, max_steer, max_steer_rate = p[i, 0], p[i, 1], p[i, 2], p[i, 3]
         max_speed, max_reverse, max_accel, max_brake = p[i, 4], p[i, 5], p[i, 6], p[i, 7]
+        drag, motor_lag = p[i, 8], p[i, 9]
+        drive[i] = _follow(drive[i], throttle[i], dt / motor_lag if motor_lag > 0 else 1.0)
         # steering moves towards its target at a limited rate, like a servo
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
@@ -134,13 +149,13 @@ def _grip(
         beta = math.atan(lr / wheelbase * math.tan(steer[i]))  # slip at the centre of gravity
         speed = vx[i] / math.cos(beta)  # signed speed along the direction of travel
         accel = accel_along_path(
-            speed, throttle[i], handbrake[i], max_speed, max_reverse, max_accel, max_brake
+            speed, drive[i], handbrake[i], max_speed, max_reverse, max_accel, max_brake, drag
         )
         new_speed = speed + accel * dt
         # braking or drag stops the car at zero instead of pushing it the other way,
         # unless the driver is holding brake at a standstill to reverse
         crossed = new_speed * speed < 0
-        reversing = throttle[i] < 0 and speed <= STOP_SPEED
+        reversing = drive[i] < 0 and speed <= STOP_SPEED
         if crossed and not reversing:
             new_speed = 0.0
         new_speed = min(max(new_speed, -max_reverse), max_speed)
@@ -166,6 +181,8 @@ def grip_params(p: CarParams) -> np.ndarray:
             p.max_reverse_speed,
             p.max_accel,
             p.max_brake,
+            p.drag,
+            p.motor_lag,
         ]
     )
 
@@ -184,6 +201,7 @@ def step_grip(state: CarState, controls: Controls, p: CarParams | np.ndarray, dt
         state.vy,
         state.yaw_rate,
         state.steer,
+        state.drive,
         np.asarray(controls.steer, dtype=np.float64),
         np.asarray(controls.throttle, dtype=np.float64),
         np.asarray(controls.handbrake, dtype=np.float64),
@@ -213,6 +231,9 @@ def _drift(
     vy: np.ndarray,
     yaw_rate: np.ndarray,
     steer: np.ndarray,
+    drive: np.ndarray,
+    slip_f: np.ndarray,
+    slip_r: np.ndarray,
     steer_in: np.ndarray,
     throttle: np.ndarray,
     handbrake: np.ndarray,
@@ -224,46 +245,67 @@ def _drift(
         mu, tyre_b, tyre_c = p[i, 5], p[i, 6], p[i, 7]
         max_steer, max_steer_rate, max_speed, max_reverse = p[i, 8], p[i, 9], p[i, 10], p[i, 11]
         max_accel, max_brake, blend = p[i, 12], p[i, 13], p[i, 14]
-        load_f = mass * GRAVITY * lr / wheelbase  # static split by the centre of gravity
-        load_r = mass * GRAVITY * lf / wheelbase
+        cg_height, drag, motor_lag, hb_strength, relax = (
+            p[i, 15],
+            p[i, 16],
+            p[i, 17],
+            p[i, 18],
+            p[i, 19],
+        )
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
         steer[i] += min(max(target - steer[i], -step), step)
         d = steer[i]
-        locked = handbrake[i] > 0.5
+        drive[i] = _follow(drive[i], throttle[i], dt / motor_lag if motor_lag > 0 else 1.0)
+        pull = min(max(handbrake[i], 0.0), 1.0)
 
         # grip model from the same state, the low-speed answer
         beta = math.atan(lr / wheelbase * math.tan(d))
         speed = vx[i] / math.cos(beta)  # as the grip model has it
         accel = accel_along_path(
-            speed, throttle[i], handbrake[i], max_speed, max_reverse, max_accel, max_brake
+            speed, drive[i], pull, max_speed, max_reverse, max_accel, max_brake, drag
         )
         new_speed = speed + accel * dt
-        if new_speed * speed < 0 and not (throttle[i] < 0 and speed <= STOP_SPEED):
+        if new_speed * speed < 0 and not (drive[i] < 0 and speed <= STOP_SPEED):
             new_speed = 0.0
         new_speed = min(max(new_speed, -max_reverse), max_speed)
         kvx = new_speed * math.cos(beta)
         kvy = new_speed * math.sin(beta)
         kr = new_speed * math.sin(beta) / lr
 
+        u, v, r = vx[i], vy[i], yaw_rate[i]
+        # slip angles the tyres would have now; the ones they have lag by `relax` metres
+        ss_f = d - math.atan2(v + lf * r, abs(u) + 1e-6)
+        ss_r = -math.atan2(v - lr * r, abs(u) + 1e-6)
+        follow = abs(u) * dt / relax if relax > 0 else 1.0
+        slip_f[i] = _follow(slip_f[i], ss_f, follow)
+        slip_r[i] = _follow(slip_r[i], ss_r, follow)
+
         # weight of the dynamic model: 0 below 0.6 x blend speed or in reverse, 1 above it
-        w = min(max((vx[i] - 0.6 * blend) / (0.4 * blend), 0.0), 1.0)
+        w = min(max((u - 0.6 * blend) / (0.4 * blend), 0.0), 1.0)
         if w > 0:
-            u, v, r = vx[i], vy[i], yaw_rate[i]
-            alpha_f = d - math.atan2(v + lf * r, u)
-            alpha_r = -math.atan2(v - lr * r, u)
             # wanted acceleration along the car: drive on the rear axle, brakes split by load
             along = accel_along_path(
-                u, throttle[i], 0.0, max_speed, max_reverse, max_accel, max_brake
+                u, drive[i], 0.0, max_speed, max_reverse, max_accel, max_brake, drag
             )
             force = mass * along
+            # weight shifts to the front under braking and to the rear under power
+            shift = mass * along * cg_height / wheelbase
+            static_r = mass * GRAVITY * lf / wheelbase
+            load_f = max(mass * GRAVITY * lr / wheelbase - shift, 0.1 * mass * GRAVITY)
+            load_r = max(static_r + shift, 0.1 * mass * GRAVITY)
             if force >= 0:
                 fx_f, fx_r = 0.0, force
             else:
-                fx_f, fx_r = force * lr / wheelbase, force * lf / wheelbase
+                fx_f, fx_r = force * load_f / (load_f + load_r), force * load_r / (load_f + load_r)
             limit_f, limit_r = mu * load_f, mu * load_r
+            # the handbrake pulls the rear wheels back, and locks them once it beats the grip
+            hb_force = pull * hb_strength * mu * static_r
+            locked = hb_force >= limit_r
+            if pull > 0 and u > STOP_SPEED:
+                fx_r -= hb_force
             fx_f = min(max(fx_f, -limit_f), limit_f)
-            fy_f = _tyre_force(alpha_f, load_f, mu, tyre_b, tyre_c)
+            fy_f = _tyre_force(slip_f[i], load_f, mu, tyre_b, tyre_c)
             room_f = math.sqrt(max(limit_f * limit_f - fx_f * fx_f, 0.0))
             fy_f = min(max(fy_f, -room_f), room_f)
             if locked:
@@ -274,7 +316,7 @@ def _drift(
                 fy_r = -limit_r * sy / norm
             else:
                 fx_r = min(max(fx_r, -limit_r), limit_r)
-                fy_r = _tyre_force(alpha_r, load_r, mu, tyre_b, tyre_c)
+                fy_r = _tyre_force(slip_r[i], load_r, mu, tyre_b, tyre_c)
                 room_r = math.sqrt(max(limit_r * limit_r - fx_r * fx_r, 0.0))
                 fy_r = min(max(fy_r, -room_r), room_r)
             cos_d, sin_d = math.cos(d), math.sin(d)
@@ -316,6 +358,11 @@ def drift_params(p: CarParams, blend_speed: float) -> np.ndarray:
             p.max_accel,
             p.max_brake,
             blend_speed,
+            p.cg_height,
+            p.drag,
+            p.motor_lag,
+            p.handbrake,
+            p.relaxation,
         ]
     )
 
@@ -331,6 +378,9 @@ def step_drift(state: CarState, controls: Controls, packed: np.ndarray, dt: floa
         state.vy,
         state.yaw_rate,
         state.steer,
+        state.drive,
+        state.slip_f,
+        state.slip_r,
         np.asarray(controls.steer, dtype=np.float64),
         np.asarray(controls.throttle, dtype=np.float64),
         np.asarray(controls.handbrake, dtype=np.float64),

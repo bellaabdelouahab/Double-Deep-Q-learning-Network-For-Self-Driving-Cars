@@ -49,6 +49,7 @@ if TYPE_CHECKING:  # TensorFlow takes seconds to load; driving and drawing don't
 
 BACKGROUND = (32, 34, 38, 255)
 ROAD = (70, 72, 78)
+PATCH = (150, 132, 100)  # dust
 WALL = (230, 230, 230, 255)
 BEAM = (80, 220, 255)
 WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
@@ -406,6 +407,12 @@ class Viewer(pyglet.window.Window):
         self.road = pyglet.sprite.Sprite(road, batch=self.static)
         self.road.position = (float(track.origin[0]), float(track.origin[1]), 0)
         self.road.scale = track.resolution
+        # low-grip patches, a shade lighter, only where this window's own cars drive
+        found = self.env.patches if track is self.env.track else np.zeros((0, 4))
+        self.patches = [
+            shapes.Circle(x, y, r, color=(*PATCH, round(110 * (1 - g) / 0.5)), batch=self.static)
+            for x, y, r, g in found
+        ]
         self.walls: list[shapes.MultiLine] = []
         self.walls_scale = 0.0
 

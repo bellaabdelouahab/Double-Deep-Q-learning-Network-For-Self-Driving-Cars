@@ -73,7 +73,7 @@ def test_per_car_parameters_match_separate_cars():
         step_drift(alone[1], one, slippery, 0.005)
     assert both.yaw[0] == pytest.approx(alone[0].yaw[0])
     assert both.yaw[1] == pytest.approx(alone[1].yaw[0])
-    assert abs(both.vy[1]) > abs(both.vy[0])  # less grip slides more
+    assert abs(both.yaw_rate[1]) < 0.7 * abs(both.yaw_rate[0])  # less grip turns less
 
 
 def test_each_car_waits_its_own_delay():
@@ -130,3 +130,12 @@ def test_trains_on_the_hardware_profile_under_randomisation(tmp_path):
     trainer.run()
     assert trainer.agent.updates > 0
     assert Trainer(tmp_path / "run").settings.env.randomise == WIDE
+
+
+def test_motion_sensors_can_be_noisy():
+    clean, noisy = env(cars=4), env(cars=4, motion_noise=0.05)
+    a, b = clean.reset(seed=1), noisy.reset(seed=1)
+    speed = clean.settings.lidar.beams  # the speed reading follows the LiDAR beams
+    assert (a[:, speed] == 0).all() and np.abs(b[:, speed]).max() > 0
+    with pytest.raises(SettingsError):
+        EnvSettings(motion_noise=-0.1).validate()

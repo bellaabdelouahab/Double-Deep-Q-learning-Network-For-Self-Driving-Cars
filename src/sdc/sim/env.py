@@ -31,6 +31,7 @@ from sdc.sim.physics import (
     step_grip,
 )
 from sdc.sim.rewards import DriftSettings, RewardWeights
+from sdc.sim.surface import SurfaceSettings, grip_at, patches
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 
@@ -102,6 +103,9 @@ class EnvSettings(Settings):
     observation: Literal["sim", "hardware"] = "sim"
     action_delay: int = 0  # agent steps between choosing an action and it taking effect
     observation_delay: int = 0  # agent steps the observation lags behind the world
+    # standard deviation of the noise on the speed, sideways speed and yaw rate readings
+    # (wheel encoder and IMU), as a fraction of their full scale
+    motion_noise: float = 0.0
     random_start: bool = True
     both_directions: bool = True
     collision_spacing: float = 0.02
@@ -109,6 +113,7 @@ class EnvSettings(Settings):
     rewards: RewardWeights = field(default_factory=RewardWeights)
     drift_reward: DriftSettings = field(default_factory=DriftSettings)
     randomise: RandomiseSettings = field(default_factory=RandomiseSettings)
+    surface: SurfaceSettings = field(default_factory=SurfaceSettings)
 
     def validate(self) -> None:
         if self.cars < 1:
@@ -117,8 +122,8 @@ class EnvSettings(Settings):
             raise SettingsError("physics_hz must be a multiple of agent_hz")
         if self.episode_seconds <= 0 or self.stall_seconds <= 0:
             raise SettingsError("episode_seconds and stall_seconds must be positive")
-        if self.action_delay < 0 or self.observation_delay < 0:
-            raise SettingsError("delays can't be negative")
+        if self.action_delay < 0 or self.observation_delay < 0 or self.motion_noise < 0:
+            raise SettingsError("delays and motion_noise can't be negative")
 
     @property
     def substeps(self) -> int:
@@ -173,6 +178,7 @@ class BatchedEnv:
         self._car_part = self._make_car_context()
         self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 5)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
+        self.patches = patches(self.track, s.surface)
         self._allocate()
 
     # --- public ---
@@ -208,6 +214,7 @@ class BatchedEnv:
             self.track = track
         elif isinstance(self.tracks, TrackPool):
             self.track = self.tracks.sample(self.rng)
+        self.patches = patches(self.track, self.settings.surface)
         self._allocate()
         self._reset_cars(np.ones(self.n, dtype=bool))
         return self._delayed_obs()
@@ -220,24 +227,28 @@ class BatchedEnv:
         self._actions.append(actions)
         applied = self._delayed(self._actions, self.action_delays)
         controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
-        controls.handbrake[:] = applied[:, 2] > 0.5
+        controls.handbrake[:] = applied[:, 2]  # proportional: a hard pull locks the rear
 
         crash = np.zeros(n, dtype=bool)
         drifting = self.car_drift
         mixed = drifting.any() and not drifting.all()
+        drift_p = self.car_drift_p
+        if len(self.patches) and drifting.any():  # grip drops on a patch; checked per step
+            drift_p = drift_p.copy()
+            drift_p[:, 5] *= grip_at(self.patches, self.state.x, self.state.y)
         if mixed:
             gripping = ~drifting
             drift_controls, grip_controls = controls.subset(drifting), controls.subset(gripping)
         for _ in range(s.substeps):
             if mixed:  # each model steps its own cars
                 part = self.state.subset(drifting)
-                step_drift(part, drift_controls, self.car_drift_p[drifting], self.dt)
+                step_drift(part, drift_controls, drift_p[drifting], self.dt)
                 self.state.assign(drifting, part)
                 part = self.state.subset(gripping)
                 step_grip(part, grip_controls, self.car_grip_p[gripping], self.dt)
                 self.state.assign(gripping, part)
             elif drifting.all():
-                step_drift(self.state, controls, self.car_drift_p, self.dt)
+                step_drift(self.state, controls, drift_p, self.dt)
             else:
                 step_grip(self.state, controls, self.car_grip_p, self.dt)
             hit = clearance(self.track, self.samples, self.state) <= 0
@@ -398,14 +409,16 @@ class BatchedEnv:
                 self.track, st.subset(scan_mask), self.rng, self.car_noise[scan_mask]
             )
 
-        parts = [
-            self.scan / s.lidar.max_range,
-            (st.vx / p.max_speed)[:, None],
-        ]
+        motion = np.column_stack(
+            [st.vx / p.max_speed, st.vy / p.max_speed, st.yaw_rate / self.max_yaw_rate]
+        )
+        if s.motion_noise > 0:
+            motion = motion + s.motion_noise * self.rng.standard_normal(motion.shape)
+        parts = [self.scan / s.lidar.max_range, motion[:, :1]]
         if s.observation == "sim":
-            parts.append((st.vy / p.max_speed)[:, None])
+            parts.append(motion[:, 1:2])
         parts += [
-            (st.yaw_rate / self.max_yaw_rate)[:, None],
+            motion[:, 2:3],
             (st.steer / p.max_steer)[:, None],
             self.last_controls[:, 1:3],
         ]
