@@ -495,35 +495,29 @@ JSON messages over WebSocket with TLS. Binary payloads (checkpoints, episode bat
 
 ### 11.1 Storage layout
 
-The data folder defaults to the platform's user data folder (via `platformdirs`) and can be changed in settings.
+The data folder defaults to the platform's user data folder (via `platformdirs`); `SDC_DATA_DIR` changes it.
 
 ```
 <data>/runs/<run-id>/
-  run.json             settings, versions, commit, seed, start time, platform
-  stats.jsonl          one line per episode: score, length, end reason, track id + hash, car id + hash, context
-  episodes/<n>.npz     full trajectories (kept episodes only)
-  checkpoints/<step>/  policy weights + training state (+ optional replay buffer)
-  eval.jsonl           evaluation results
-  tb/                  TensorBoard logs
+  settings.json        everything the run was started with
+  train.csv            one row per log interval: speed, recent laps, crash rate, losses
+  eval.csv             one row per evaluation
+  episodes/<n>.npz     every evaluation's drives at n transitions (training/library.py)
+  best.keras           the policy with the best evaluation so far
+  checkpoint/          weights, optimizer and trainer state (+ optional replay buffer)
 ```
 
-- Each kept trajectory stores the **track id and hash** and the **car id and hash**, so the library can always redraw it, even in generalist runs where these change per episode. Generated tracks are copied into the run folder.
-- Per step it stores time, x, y, yaw, vx, vy, yaw rate, steering, throttle, handbrake and each reward term.
+- An episodes file holds, per evaluation track, the track itself and per step and car: x, y, yaw, vx, vy, yaw rate, steering angle, controls and laps so far, plus each car's final score and how it ended.
 - States are stored, not only actions, so replays never depend on re-simulating with exactly the same code.
+- Evaluation drives are the ones worth keeping: the same tracks and starts every time and no exploration, so watching them in order shows the progress honestly. About 0.5 MB per evaluation; `keep_episodes: false` turns it off.
 
-### 11.2 What is kept
+### 11.2 Viewing
 
-- The summary of every episode.
-- Full trajectories for every new best, every Nth episode and the last K.
-- Checkpoints at intervals, plus the best by evaluation.
+**Library** panel (6): step through the runs with recorded drives; each shows its algorithm, drift mode, progress and reward weights. **Best** replays the best evaluation; **Earlier** and **Later** step through training. N switches between the evaluation tracks, Tab between cars.
 
-### 11.3 Viewing
+From the command line: `sdc runs` lists runs, `sdc replay <run> [--at N]` opens a replay, and `sdc import <folder or .zip>` copies a run trained elsewhere (Kaggle, another PC) into the library. An import is checked before it shows up, and paths that would leave the run folder are skipped. `sdc view <run>` drives with the run's own car, physics and reward weights.
 
-**Library** panel: list runs with their car, drift mode and reward weights. From there you can:
-- watch the best episode
-- watch progress through training (episodes 100, 500, 1,000…)
-- play the live stream
-- overlay several episodes as ghost cars (added after the basics)
+Later: overlay several episodes as ghost cars, and play a live stream from a cloud run (Phase 8).
 
 ## 12. Interface
 

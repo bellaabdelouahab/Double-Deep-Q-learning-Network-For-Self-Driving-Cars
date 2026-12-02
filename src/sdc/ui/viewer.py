@@ -30,6 +30,7 @@ from sdc.sim.rewards import RewardWeights
 from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
 from sdc.training.demos import DemoRecorder
+from sdc.training.library import RunInfo
 from sdc.ui.camera import Camera
 from sdc.ui.draw_tool import DrawTool
 from sdc.ui.drive import Keys, Steering
@@ -37,6 +38,7 @@ from sdc.ui.editor import Stroke
 from sdc.ui.input import InputRouter
 from sdc.ui.menu import BottomMenu
 from sdc.ui.panels import tabs
+from sdc.ui.playback import Playback
 from sdc.ui.scene import Scene
 from sdc.ui.training import LocalTraining
 from sdc.ui.widgets import PAD, Box, Label
@@ -95,6 +97,8 @@ class Viewer(pyglet.window.Window):
         self.ui_setting = 1.0
         self.last_terms = np.zeros(5)
         self.training: LocalTraining | None = None
+        self.playback: Playback | None = None
+        self.library_status = ""
         self.recorder: DemoRecorder | None = None
         self.train_status = ""  # how the last training run ended
         self.hand_cursor = False
@@ -130,10 +134,16 @@ class Viewer(pyglet.window.Window):
     # --- actions (keys and menu) ---
 
     def next_track(self) -> None:
+        if self.playback is not None:
+            self.playback.next_track()
+            self.scene = self.playback.scene()
+            self._build_track()
+            self.fit()
+            return
         self.show_track((self.track_index + 1) % len(self.tracks))
 
     def show_track(self, index: int) -> None:
-        if self.training is not None or self.draw_tool.active:
+        if self.training is not None or self.playback is not None or self.draw_tool.active:
             return  # the trainer picks its tracks
         self.track_index = index
         self.obs = self.env.reset(track=self.tracks[index])
@@ -146,12 +156,42 @@ class Viewer(pyglet.window.Window):
         self.tracks.append(TrackPool(1, seed=seed).tracks[0])
         self.show_track(len(self.tracks) - 1)
 
+    # --- library ---
+
+    def watch_recording(self, run: RunInfo, transitions: int) -> None:
+        """Replay what `run` drove in its evaluation at `transitions`."""
+        if self.training is not None:
+            self.library_status = "stop training to watch a replay"
+            return
+        try:
+            self.playback = Playback(run, transitions)
+        except (OSError, ValueError, KeyError) as e:
+            self.library_status = f"can't read that replay: {e}"[:70]
+            return
+        self.human = False
+        self.set_recording(False)
+        self.library_status = ""
+        self.focus = 0
+        self.scene = self.playback.scene()
+        self._build_track()
+        self.fit()
+
+    def stop_playback(self) -> None:
+        if self.playback is None:
+            return
+        self.playback = None
+        self.scene = Scene.from_env(self.env, np.zeros(self.env.n))
+        self.focus = min(self.focus, self.scene.n - 1)
+        self._build_track()
+        self.fit()
+
     # --- drawing ---
 
     def start_drawing(self, stroke: Stroke | None = None) -> None:
         if self.training is not None:
             self.draw_status = "stop training to draw"
             return
+        self.stop_playback()
         self.menu.close()
         self.camera.following = False
         self.draw_tool.start(stroke)
@@ -228,6 +268,7 @@ class Viewer(pyglet.window.Window):
             return
         self.human = on
         if on:
+            self.stop_playback()
             self.focus = 0
             self.chase(True)
             # no reset for standing still or taking your time (the env reads these every step)
@@ -264,6 +305,7 @@ class Viewer(pyglet.window.Window):
                 if self.train_tracks_mode == 2:
                     overrides["train_tracks"] = 0
             self.set_recording(False)
+            self.stop_playback()
             self.human = False
             folder = runs_dir() / time.strftime("ui-%Y%m%d-%H%M%S")
             self.training = LocalTraining(folder, self.train_settings, self.speed, overrides)
@@ -402,6 +444,11 @@ class Viewer(pyglet.window.Window):
         if self.training is not None:
             self._poll_training()
             return
+        if self.playback is not None:
+            if not self.paused:
+                self.playback.advance(self.speed or 4)
+                self.scene = self.playback.scene()
+            return
         if self.paused or self.draw_tool.active:
             return
         if self.speed:
@@ -519,13 +566,15 @@ class Viewer(pyglet.window.Window):
         self._place_cars()
         self.dynamic.draw()
         sc, i = self.scene, self.focus
-        if self.training is not None:
+        if self.playback is not None:
+            who = self.playback.caption(i)
+        elif self.training is not None:
             who = f"training car {i + 1}/{sc.n}"
         else:
             who = "you" if self.human and i == 0 else f"car {i + 1}/{sc.n}"
         self.label.text = (
             f"{who}   {sc.vx[i]:.1f} m/s   laps {sc.laps[i]:.2f}   track {sc.track.spec.id}   "
-            + ("" if self.training else self.last_end)
+            + ("" if self.training or self.playback else self.last_end)
             + ("   [paused]" if self.paused else "")
         )
         self.label.draw()
@@ -679,19 +728,30 @@ def watch(
     follow: bool = False,
     human: bool = False,
     train_settings: TrainSettings | None = None,
+    run_settings: TrainSettings | None = None,
+    replay: tuple[RunInfo, int] | None = None,
 ) -> None:
     """Open the viewer. With `screenshot`, record for `after` seconds and close: a .gif gets
-    the whole clip at 10 frames per second, any other file just the last frame."""
+    the whole clip at 10 frames per second, any other file just the last frame.
+
+    `run_settings` (the policy's run) gives the car, physics and reward weights it learned
+    with; `replay` opens on that run's evaluation drive at the given transitions."""
+    env_settings = EnvSettings(cars=cars)
     car = Car.builtin()
+    if run_settings is not None:
+        env_settings = run_settings.env.replace(cars=cars)
+        car = Car.builtin(run_settings.car)
     tracks = TrackPool(4, seed=seed + 10_000).tracks  # the evaluation tracks
     tracks += saved_tracks()
-    env = BatchedEnv(car, tracks[0], EnvSettings(cars=cars), seed=seed)
+    env = BatchedEnv(car, tracks[0], env_settings, seed=seed)
     agent = None
     if policy is not None:
         from sdc.agents.policy import load_player
 
         agent = load_player(policy, env.obs_size, env.context_size)
     viewer = Viewer(env, agent, tracks, human, train_settings)
+    if replay is not None:
+        viewer.watch_recording(*replay)
     viewer.follow(follow)
     viewer.chase(human)
     if screenshot is not None:

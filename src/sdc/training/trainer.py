@@ -33,6 +33,7 @@ from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackGenSettings, TrackPool
 from sdc.training.demos import load_demos
+from sdc.training.library import EvalRecorder
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +79,7 @@ class TrainSettings(Settings):
     checkpoint_every: int = 100_000
     log_every: int = 10_000
     keep_replay: bool = True  # include the replay buffer in checkpoints
+    keep_episodes: bool = True  # save every evaluation's drives for the library
     demos: tuple[str, ...] = ()  # recorded drives (see training/demos.py) put in replay first
     # saved tracks (names in the tracks folder, or paths) trained on with the generated ones;
     # with train_tracks 0, only these
@@ -135,6 +137,7 @@ def evaluate(
     cars: int,
     seed: int,
     stop: Callable[[], bool] = lambda: False,
+    recorder: EvalRecorder | None = None,
 ) -> EvalResult | None:
     """One deterministic episode per car on every track, same starts every time.
     None if `stop()` turned true before it finished."""
@@ -144,19 +147,28 @@ def evaluate(
         obs = env.reset(seed=seed + k, track=track)
         total = np.zeros(cars)
         finished = np.zeros(cars, dtype=bool)
+        track_laps, ends = np.zeros(cars), [""] * cars
+        if recorder is not None:
+            recorder.start(track)
         while not finished.all():
             if stop():
                 return None
-            out = env.step(agent.env_actions(agent.act(obs, env.context, deterministic=True)))
+            controls = agent.env_actions(agent.act(obs, env.context, deterministic=True))
+            if recorder is not None:
+                recorder.record(env, controls, ~finished)
+            out = env.step(controls)
             total += np.where(finished, 0, out.reward)
             done = (out.terminated | out.truncated) & ~finished
             for i in np.flatnonzero(done):
                 laps.append(out.episode_progress[i] / track.length)
+                track_laps[i], ends[i] = laps[-1], End(int(out.end[i])).name.lower()
                 crashes.append(out.end[i] in (End.CRASH, End.SPIN, End.STALL))
                 returns.append(total[i])
                 speeds.append(out.episode_progress[i] / (out.episode_steps[i] * env.agent_dt))
             finished |= done
             obs = out.obs
+        if recorder is not None:
+            recorder.finish(list(track_laps), ends)
     return EvalResult(
         float(np.mean(laps)),
         float(np.mean(crashes)),
@@ -320,9 +332,14 @@ class Trainer:
 
     def _evaluate(self, stop: Callable[[], bool] = lambda: False) -> EvalResult | None:
         s = self.settings
-        result = evaluate(self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed, stop)
+        recorder = EvalRecorder() if s.keep_episodes else None
+        result = evaluate(
+            self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed, stop, recorder
+        )
         if result is None:
             return None  # stopped halfway; it runs again at the same point after a resume
+        if recorder is not None:
+            recorder.save(self.folder / "episodes" / f"{self.transitions}.npz")
         row = {"transitions": self.transitions, **result.as_row()}
         self._write("eval.csv", row)
         log.info("eval at %d: %s", self.transitions, result.as_row())

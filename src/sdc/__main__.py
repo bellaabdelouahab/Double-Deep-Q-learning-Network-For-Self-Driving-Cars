@@ -3,9 +3,13 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from typing import TYPE_CHECKING
 
 from sdc import __version__
 from sdc.paths import data_dir
+
+if TYPE_CHECKING:
+    from sdc.training.trainer import TrainSettings
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,6 +32,13 @@ def build_parser() -> argparse.ArgumentParser:
     drive = commands.add_parser("drive", help="drive a car yourself (arrows, Space)")
     drive.add_argument("run", nargs="?", help="a run whose policy drives the other cars")
     drive.add_argument("--cars", type=int, help="cars on track (default 1, or 4 with a run)")
+    commands.add_parser("runs", help="list the runs in the data folder")
+    replay = commands.add_parser("replay", help="watch a run's recorded evaluation drives")
+    replay.add_argument("run")
+    replay.add_argument("--at", type=int, help="transitions of the evaluation (default: best)")
+    bring = commands.add_parser("import", help="copy a run folder or .zip into the library")
+    bring.add_argument("source")
+    bring.add_argument("--name", help="run name in the library (default: the folder's)")
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
@@ -53,6 +64,47 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
     except KeyboardInterrupt:
         trainer.checkpoint()
         print(f"stopped at {trainer.transitions:,} transitions, checkpoint saved")
+
+
+def run_settings(run: str | None) -> TrainSettings | None:
+    """A run's settings, so its policy drives the car and physics it learned with."""
+    from sdc.paths import runs_dir
+    from sdc.training.trainer import TrainSettings
+
+    saved = runs_dir() / run / "settings.json" if run else None
+    return TrainSettings.load(saved) if saved is not None and saved.exists() else None
+
+
+def list_runs() -> None:
+    from sdc.paths import runs_dir
+    from sdc.training.library import list_runs
+
+    found = list_runs(runs_dir())
+    if not found:
+        print(f"no runs in {runs_dir()}")
+    for run in found:
+        print(f"{run.name:24} {run.summary()}")
+
+
+def replay(run: str, at: int | None) -> int:
+    from sdc.paths import runs_dir
+    from sdc.training.library import read_run
+
+    info = read_run(runs_dir() / run)
+    recorded = info.recorded()
+    if not recorded:
+        print(f"{run} has no recorded drives (runs record them from Phase 7 on)")
+        return 1
+    if at is None:
+        scores = {int(row["transitions"]): row["laps"] for row in info.evals}
+        at = max(recorded, key=lambda t: scores.get(t, -1.0))
+    elif at not in recorded:
+        print(f"no recording at {at:,}; there are: {', '.join(f'{t:,}' for t in recorded)}")
+        return 1
+    from sdc.ui.viewer import watch
+
+    watch(None, run_settings=run_settings(run), replay=(info, at))
+    return 0
 
 
 def bench(cars: int, seconds: float) -> None:
@@ -97,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
 
         policy = runs_dir() / args.run / "best.keras" if args.run else None
         shot = Path(args.screenshot) if args.screenshot else None
+        settings = run_settings(args.run)
         trainer_settings = TrainSettings.load(args.train_settings) if args.train_settings else None
         watch(
             policy,
@@ -105,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             after=args.after,
             follow=args.follow,
             train_settings=trainer_settings,
+            run_settings=settings,
         )
     elif args.command == "drive":
         from sdc.paths import runs_dir
@@ -112,7 +166,24 @@ def main(argv: list[str] | None = None) -> int:
 
         policy = runs_dir() / args.run / "best.keras" if args.run else None
         cars = args.cars or (4 if args.run else 1)
-        watch(policy, cars=cars, human=True)
+        watch(policy, cars=cars, human=True, run_settings=run_settings(args.run))
+    elif args.command == "runs":
+        list_runs()
+    elif args.command == "replay":
+        return replay(args.run, args.at)
+    elif args.command == "import":
+        from pathlib import Path
+
+        from sdc.paths import runs_dir
+        from sdc.settings import SettingsError
+        from sdc.training.library import import_run
+
+        try:
+            info = import_run(Path(args.source), runs_dir(), args.name)
+        except SettingsError as e:
+            print(e)
+            return 1
+        print(f"imported {info.name}: {info.summary()}")
     elif args.command == "bench":
         bench(args.cars, args.seconds)
     elif args.command in (None, "info"):

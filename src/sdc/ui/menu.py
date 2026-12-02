@@ -16,7 +16,7 @@ from sdc.ui.widgets import DIM, FONT, GAP, PAD, Box, Label, Panel, Row, TabButto
 
 KEY_1, KEY_ESCAPE = 0x31, 0xFF1B  # pyglet.window.key._1 and ESCAPE
 PANEL_MIN_WIDTH = 280  # points
-HINT = "1-5 panels    Esc close    P pause    F fit    C follow"
+HINT = "1-6 panels    Esc close    P pause    F fit    C follow"
 
 
 @dataclass
