@@ -1,8 +1,9 @@
 """The track drawing tool: an input layer plus its preview, on top of editor.Stroke.
 
 Hold the left button and draw; the right button still pans. Shift+wheel sets the width of
-what comes next, Ctrl+Z / Ctrl+Y undo and redo, Enter finishes, Esc gives up. Letting go near
-the start closes the loop. Near the window edge the view follows the pen.
+what comes next, Ctrl+Z / Ctrl+Y undo and redo, L closes the loop from wherever the end is,
+Enter finishes, Esc gives up. Letting go near the start closes the loop too. Near the window
+edge the view follows the pen.
 """
 
 from __future__ import annotations
@@ -67,6 +68,8 @@ class DrawTool:
             return ""
         if s.closed:
             return "closed loop  -  Enter to save, Ctrl+Z to reopen"
+        if s.close_error:
+            return s.close_error
         if s.cursor is not None:
             kinds = sorted({p.kind for p in s.problems})
             why = "bend too tight" if kinds == ["knot"] else "too close to the track"
@@ -99,8 +102,8 @@ class DrawTool:
             return
         v = self.viewer
         # the pen near an edge drags the view along, so long tracks fit in one stroke
-        pan_x = EDGE_SPEED * ((x < EDGE_PX) - (x > v.width - EDGE_PX))
-        pan_y = EDGE_SPEED * ((y < EDGE_PX) - (y > v.height - EDGE_PX))
+        pan_x = EDGE_SPEED * (int(x < EDGE_PX) - int(x > v.width - EDGE_PX))
+        pan_y = EDGE_SPEED * (int(y < EDGE_PX) - int(y > v.height - EDGE_PX))
         if pan_x or pan_y:
             v.camera.pan(pan_x, pan_y)
         self._draw_at(x, y)
@@ -134,6 +137,8 @@ class DrawTool:
             self.stroke.redo() if shift else self.stroke.undo()
         elif ctrl and symbol == key.Y:
             self.stroke.redo()
+        elif symbol == key.L:
+            self.stroke.close()
         elif symbol in (key.ENTER, key.RETURN):
             self.viewer.finish_drawing()
         elif symbol == key.ESCAPE:

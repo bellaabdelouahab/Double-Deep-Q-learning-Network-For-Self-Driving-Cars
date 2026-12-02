@@ -16,9 +16,10 @@ import queue
 import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sdc.training.trainer import TrainSettings
+if TYPE_CHECKING:
+    from sdc.training.trainer import TrainSettings
 
 Message = tuple[str, dict[str, Any]]
 
@@ -42,7 +43,7 @@ def _work(
         return float(speed.value)
 
     try:
-        from sdc.training.trainer import Trainer
+        from sdc.training.trainer import Trainer, TrainSettings
 
         trainer = Trainer(Path(folder), TrainSettings.from_dict(settings) if settings else None)
         trainer.run(stop=stopping.is_set, report=report, pace=pace)

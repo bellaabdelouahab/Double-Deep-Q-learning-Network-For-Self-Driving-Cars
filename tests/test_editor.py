@@ -51,14 +51,36 @@ def test_crossing_the_track_is_refused_and_drawing_resumes_when_valid():
     assert not find_problems(curve.points, curve.widths, closed=False)
 
 
-def test_a_bend_tighter_than_half_the_width_is_a_knot():
+def test_a_sharp_flick_becomes_the_tightest_legal_arc():
     s = Stroke(width=3.0)
     draw(s, [(x, 0.0) for x in np.linspace(0, 10, 100)])
-    # a 0.8 m radius U-turn with a 3 m wide road: the inner wall would fold
-    assert draw(
-        s, [(10 + 0.8 * np.sin(a), 0.8 - 0.8 * np.cos(a)) for a in np.linspace(0, np.pi, 30)]
-    )
-    assert any(p.kind == "knot" for p in s.problems)
+    # the mouse flicks up and back: a 3 m road can't turn on the spot, so it swings round
+    assert draw(s, [(10.0, y) for y in np.linspace(0, 8, 30)]) == 0
+    assert draw(s, [(x, 8.0) for x in np.linspace(10, 0, 60)]) == 0
+    curve = s.curve()
+    assert not find_problems(curve.points, curve.widths, closed=False)
+    radius = 1 / np.abs(geo.curvature(curve.points, closed=False)).max()
+    assert radius >= 1.5  # never tighter than half the width
+    assert curve.points[-1][1] > 3  # it swung round instead of folding back
+
+
+def test_closing_from_the_side_redraws_the_end_into_a_smooth_join():
+    s = Stroke(width=2.0)
+    # three sides of a square-ish loop, ending beside the start, pointing across it
+    path = [(x, 0.0) for x in np.linspace(0, 30, 120)]
+    path += [(30.0, y) for y in np.linspace(0, 20, 80)]
+    path += [(x, 20.0) for x in np.linspace(30, -6, 140)]
+    path += [(-6.0, y) for y in np.linspace(20, 4, 60)]
+    assert draw(s, path) == 0
+    assert s.close(), s.close_error
+    spec = s.to_spec("square")
+    assert not find_problems(np.array(spec.centerline), np.array(spec.width), closed=True)
+
+
+def test_closing_a_short_scribble_says_why():
+    s = Stroke()
+    draw(s, [(x, 0.0) for x in np.linspace(0, 4, 40)])
+    assert not s.close() and "too short" in s.close_error
 
 
 def test_width_changes_apply_from_that_point_on():

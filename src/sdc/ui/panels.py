@@ -86,6 +86,7 @@ def track_tab(v: Viewer) -> Tab:
         Row(
             Button("Undo", stroke_do("undo")),
             Button("Redo", stroke_do("redo")),
+            Button("Close loop  L", stroke_do("close")),
             Button("Finish  Enter", v.finish_drawing),
         ),
         width,
