@@ -33,6 +33,9 @@ class Tyre(Settings):
     c: float = 1.6  # Pacejka shape factor
     # metres rolled before a change of slip builds its full sideways force (relaxation length)
     relaxation: float = 0.05
+    # how much a tyre's friction drops per unit of extra load over its static share; it
+    # makes load shifted to one side cost grip overall, as on real tyres
+    load_sensitivity: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ class CarProfile(Settings):
             motor_lag=self.motor_lag,
             handbrake=self.handbrake,
             relaxation=self.tyre.relaxation,
+            load_sensitivity=self.tyre.load_sensitivity,
         )
 
 
@@ -138,6 +142,7 @@ class CarParams:
     motor_lag: float = 0.0
     handbrake: float = 1.5
     relaxation: float = 0.0
+    load_sensitivity: float = 0.0
 
 
 @dataclass
