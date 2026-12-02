@@ -43,7 +43,7 @@ BEAM = (80, 220, 255)
 WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
 FOLLOW_ZOOM = 4.0  # zoom used when following starts from further out
 MAX_STEP_TIME = 0.012  # seconds of stepping per tick at "max" speed, so the window stays smooth
-STOP_WAIT = 120.0  # seconds a closing window gives a training run to save its checkpoint
+STOP_WAIT = 60.0  # seconds a stopping run gets to save before it's killed
 
 
 def car_texture(car: Car) -> tuple[pyglet.image.AbstractImage, tuple[float, float, float, float]]:
@@ -175,9 +175,12 @@ class Viewer(pyglet.window.Window):
             self.stats = {"run": folder.name, "status": "starting"}
             self.train_status = ""
             self.hud.build(self.ui_batch, None)
-        else:
+        elif not self.training.stop_asked:
             self.training.stop()
             self.stats["status"] = "saving"
+        else:  # pressed again while saving: don't wait
+            self.training.kill()
+            self.train_status = f"{self.stats['run']}: stopped without saving the last minutes"
 
     def _end_training(self) -> None:
         self.training = None
@@ -349,6 +352,10 @@ class Viewer(pyglet.window.Window):
             elif kind == "error":
                 self.train_status = f"{self.stats['run']} failed: {data['message'][:60]}"
                 print(data["trace"])
+        asked = self.training.stop_asked
+        if asked and self.training.alive and time.monotonic() - asked > STOP_WAIT:
+            self.training.kill()
+            self.train_status = f"{self.stats['run']}: saving took too long, stopped without it"
         if not self.training.alive:
             if not self.train_status:  # died without a word: killed, or crashed on start
                 code = self.training.process.exitcode
@@ -470,6 +477,7 @@ class Viewer(pyglet.window.Window):
     def on_close(self) -> None:
         if self.training is not None:
             self.training.stop(wait=STOP_WAIT)  # let it save, so the run can be resumed
+            self.training.kill()
         super().on_close()
 
     def frame(self) -> Image.Image:
