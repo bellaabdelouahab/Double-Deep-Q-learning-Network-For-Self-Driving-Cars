@@ -126,7 +126,7 @@ def test_observation_and_context_shapes(car, ring):
     assert obs.shape == (4, 32 + 8) and obs.dtype == np.float32
     assert env.context.shape == (4, 11)
     hw = make(car, ring, observation="hardware")
-    assert hw.reset().shape == (4, 32 + 5)
+    assert hw.reset().shape == (4, 32 + 7)  # with the accelerometer, without sideways speed
     assert hw.context.shape == (4, 10)  # no grip
 
 

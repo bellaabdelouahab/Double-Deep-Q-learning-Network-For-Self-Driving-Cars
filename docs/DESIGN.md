@@ -262,13 +262,13 @@ All values scaled to roughly [-1, 1]. The profile is a setting stored with every
 | Group | `sim` profile | `hardware` profile |
 |---|---|---|
 | LiDAR | 32 distances ÷ range | same |
-| Motion | forward speed, sideways speed, yaw rate | wheel speed, yaw rate (IMU) |
+| Motion | forward speed, sideways speed, yaw rate | wheel speed, yaw rate and forward and sideways acceleration (IMU) |
 | Controls | current steering, last throttle/brake, last handbrake | same |
 | Track | heading error and offset from the centre line | none |
 | Context | car length, width, mass, grip, max speed, drift on/off, reward weights | same, **without grip** |
 
 - **`sim`** is the default for development. It contains values a real car can't measure directly: sideways speed needs an estimator, and map-relative values need a localiser on a known map.
-- **`hardware`** uses only what a real RC car can measure: LiDAR, an IMU and wheel speed. It's the target for the policy that eventually runs on the robot (section 16).
+- **`hardware`** uses only what a real RC car can measure: LiDAR, an IMU and wheel speed. Its speed is the rear wheel encoder's, which reads zero while the handbrake locks the wheels even as the car slides on. The accelerometer is how it can feel a slide: sideways acceleration that differs from speed × yaw rate means the slide is growing or shrinking. It's the target for the policy that eventually runs on the robot (section 16).
 
 ### 7.3 Actions
 

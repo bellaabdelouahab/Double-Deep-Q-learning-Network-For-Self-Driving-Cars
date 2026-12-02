@@ -139,3 +139,28 @@ def test_motion_sensors_can_be_noisy():
     assert (a[:, speed] == 0).all() and np.abs(b[:, speed]).max() > 0
     with pytest.raises(SettingsError):
         EnvSettings(motion_noise=-0.1).validate()
+
+
+def test_hardware_profile_feels_acceleration():
+    e = env(cars=1, observation="hardware", drift=True)
+    e.reset()
+    beams = e.settings.lidar.beams
+    for _ in range(20):
+        obs = e.step(np.array([[0.0, 1.0, 0.0]])).obs
+    assert e.accel[0, 0] > 1.0 and obs[0, beams + 2] == pytest.approx(e.accel[0, 0] / 10, abs=1e-4)
+    for _ in range(40):
+        e.step(np.array([[0.5, 0.3, 0.0]]))
+    st = e.state
+    assert e.accel[0, 1] == pytest.approx(st.vx[0] * st.yaw_rate[0], rel=0.2)  # in a turn
+    assert e.obs_size == beams + 7
+
+
+def test_locked_wheels_read_zero_speed():
+    e = env(cars=1, observation="hardware", drift=True, random_start=False)
+    e.reset()
+    for _ in range(15):  # about 2.8 m/s, before the first corner
+        obs = e.step(np.array([[0.0, 1.0, 0.0]])).obs
+    speed = e.settings.lidar.beams
+    assert obs[0, speed] > 0.3
+    obs = e.step(np.array([[0.0, 0.0, 1.0]])).obs  # yank the handbrake
+    assert obs[0, speed] == 0.0 and e.state.vx[0] > 1.5  # the car still slides on

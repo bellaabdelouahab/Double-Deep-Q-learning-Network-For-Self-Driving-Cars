@@ -42,6 +42,7 @@ class CarState:
     drive: Array  # throttle as the motor delivers it, following the command with a lag
     slip_f: Array  # front and rear slip angles the tyres have built up (relaxation), rad
     slip_r: Array
+    wheel: Array  # rear wheel speed as an encoder reads it: 0 while the handbrake locks them
 
     @classmethod
     def zeros(cls, n: int) -> CarState:
@@ -64,7 +65,7 @@ class CarState:
     def reset(self, mask: np.ndarray, x: Array, y: Array, yaw: Array) -> None:
         """Put the masked cars at new poses, standing still."""
         self.x[mask], self.y[mask], self.yaw[mask] = x, y, yaw
-        for name in ("vx", "vy", "yaw_rate", "steer", "drive", "slip_f", "slip_r"):
+        for name in ("vx", "vy", "yaw_rate", "steer", "drive", "slip_f", "slip_r", "wheel"):
             getattr(self, name)[mask] = 0.0
 
 
@@ -208,6 +209,7 @@ def step_grip(state: CarState, controls: Controls, p: CarParams | np.ndarray, dt
         per_car(packed, len(state)),
         dt,
     )
+    state.wheel[:] = state.vx  # the grip model's wheels never lock or spin
 
 
 def per_car(packed: np.ndarray, n: int) -> np.ndarray:
@@ -245,6 +247,7 @@ def _drift(
     drive: np.ndarray,
     slip_f: np.ndarray,
     slip_r: np.ndarray,
+    wheel: np.ndarray,
     steer_in: np.ndarray,
     throttle: np.ndarray,
     handbrake: np.ndarray,
@@ -348,6 +351,8 @@ def _drift(
             yaw_rate[i] = w * dyr + (1 - w) * kr
         else:
             vx[i], vy[i], yaw_rate[i] = kvx, kvy, kr
+            locked = False
+        wheel[i] = 0.0 if locked else vx[i]
 
         # semi-implicit Euler: the new velocities move the car
         c, s = math.cos(yaw[i]), math.sin(yaw[i])
@@ -400,6 +405,7 @@ def step_drift(state: CarState, controls: Controls, packed: np.ndarray, dt: floa
         state.drive,
         state.slip_f,
         state.slip_r,
+        state.wheel,
         np.asarray(controls.steer, dtype=np.float64),
         np.asarray(controls.throttle, dtype=np.float64),
         np.asarray(controls.handbrake, dtype=np.float64),

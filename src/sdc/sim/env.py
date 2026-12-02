@@ -38,6 +38,7 @@ from sdc.sim.track_gen import TrackPool
 # reference car for scaling the context inputs (the built-in red car)
 REF_LENGTH, REF_WIDTH, REF_MASS, REF_SPEED = 0.9, 0.5, 9.45, 8.0
 OBS_LIMIT = 5.0  # observations are scaled to about -1..1 and clipped to this
+ACCEL_SCALE = 10.0  # m/s², about 1 g
 
 STEER_LEVELS = (-1.0, -0.5, 0.0, 0.5, 1.0)
 THROTTLE_LEVELS = (1.0, 0.0, -1.0)
@@ -176,7 +177,7 @@ class BatchedEnv:
         beta = math.atan(p.lr / p.wheelbase * math.tan(p.max_steer))
         self.max_yaw_rate = p.max_speed * math.sin(beta) / p.lr
         self._car_part = self._make_car_context()
-        self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 5)
+        self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 7)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
         self.patches = patches(self.track, s.surface)
         self._allocate()
@@ -258,6 +259,11 @@ class BatchedEnv:
                 st.vx[hit] = st.vy[hit] = st.yaw_rate[hit] = 0.0
                 crash |= hit
         self.last_controls = applied
+        # what an IMU feels: the change of the body velocity plus the turning of the frame
+        st = self.state
+        self.accel[:, 0] = (st.vx - self._last_v[:, 0]) / self.agent_dt - st.vy * st.yaw_rate
+        self.accel[:, 1] = (st.vy - self._last_v[:, 1]) / self.agent_dt + st.vx * st.yaw_rate
+        self._last_v[:] = np.column_stack([st.vx, st.vy])
 
         progress = self._update_progress()
         self.steps += 1
@@ -329,6 +335,8 @@ class BatchedEnv:
         self.steps = np.zeros(n, dtype=np.int64)
         self.scan = np.zeros((n, s.lidar.beams))
         self.last_controls = np.zeros((n, 3))
+        self.accel = np.zeros((n, 2))  # forward and sideways, m/s², car frame
+        self._last_v = np.zeros((n, 2))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
         self.car_drift: np.ndarray = np.full(n, s.drift)
         # per car: packed physics, the factors they were drawn with (mass, grip, power,
@@ -385,6 +393,7 @@ class BatchedEnv:
         self.travelled[mask] = self.best[mask] = self.stall_time[mask] = 0.0
         self.steps[mask] = 0
         self.last_controls[mask] = 0.0
+        self.accel[mask] = self._last_v[mask] = 0.0
         for a in self._actions:
             a[mask] = 0.0
         fresh = self._observe(scan_mask=mask, rows=mask)
@@ -410,15 +419,23 @@ class BatchedEnv:
             )
 
         motion = np.column_stack(
-            [st.vx / p.max_speed, st.vy / p.max_speed, st.yaw_rate / self.max_yaw_rate]
+            [
+                # the hardware profile only has the wheel encoder, which locked wheels stop
+                (st.wheel if s.observation == "hardware" else st.vx) / p.max_speed,
+                st.vy / p.max_speed,
+                st.yaw_rate / self.max_yaw_rate,
+                self.accel / ACCEL_SCALE,
+            ]
         )
         if s.motion_noise > 0:
             motion = motion + s.motion_noise * self.rng.standard_normal(motion.shape)
         parts = [self.scan / s.lidar.max_range, motion[:, :1]]
         if s.observation == "sim":
             parts.append(motion[:, 1:2])
+        parts += [motion[:, 2:3]]
+        if s.observation == "hardware":
+            parts.append(motion[:, 3:5])  # the IMU's accelerometer
         parts += [
-            motion[:, 2:3],
             (st.steer / p.max_steer)[:, None],
             self.last_controls[:, 1:3],
         ]
