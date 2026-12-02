@@ -1,60 +1,33 @@
-# Self Driving Cars Using Double Deep Q-learning Network 
+# Self-Driving Car
 
-## Introduction
-This is a Tensorflow implementation of Double-DQN Agent [[paper](https://arxiv.org/abs/1509.06461)]
+A 2D driving simulator where a reinforcement-learning agent learns to drive. The goal is a simulator that follows robotics conventions, so a trained driver can later move to a real RC car.
 
+> **Status: v2 rewrite in progress.** The design is in [docs/DESIGN.md](docs/DESIGN.md). The phase plan is in section 17.
+>
+> The original version (pyglet + Double DQN, 2022–2024) lives on the [`legacy-main`](../../tree/legacy-main) branch and the `v1-legacy` tag.
 
-In this work, I represent a simple self-driving car using the DDQN algorithm.
+## Development setup
 
-The algorithm consists of two main parts. The model and the agent
+The project uses [uv](https://docs.astral.sh/uv/) for the environment and a universal lock file (`uv.lock`).
 
-- Model
+```bash
+pip install uv            # once, if uv isn't installed
+uv sync                   # creates .venv with Python 3.11 and installs everything
+uv run pytest             # tests
+uv run ruff check .       # lint
+uv run ruff format .      # format
+uv run mypy               # type check
+uv run python -m sdc --version
+```
 
-The model is an artificial neural network that consists of five layers. <br>
- -> The input layer : represents the distance of the car from the walls on the front side, left side, and right side. <br>
- -> hidden layers : There are 3 hidden layers, each layer containing 32 neurons. <br>
- -> out-put layer : The output layer represents the action that the agent takes based on the calculation of the NN, <br>
-    There are three possible actions: left, right, and break (decrease speed).<br>
-    
- Model Structure
- 
- <p align="center"><img src="https://github.com/bellaabdelouahab/Double-Deep-Q-learning-Network-For-Self-Driving-Cars/blob/main/Media/IMG_20220415_101040.jpg" width="100%" alt=""/></p>
- 
- - Agent
-  The Q-learning agent uses a Q-table, which is a multi-dimotional table. <br>
-  containsin the different stateofom thenvironmentnt beside the score for that state <br>
-  The q-table for each state is normally updated by the corresponding scroe for that state. <br>
-  But with using the DDQN algorithm, we actually use two models known as Q-eval and Q-target. <br>
-  The Q-eval is the model responsible for the training and taking action. <br>
-  On the other hand, we do not train the Q-target; instead, we only update its weights every specified number of episodes. <br>
-  The role of the Q-target is to update the Q-table so that the agent does not get stuck in one area and get used to low scores. <br>
-  Further explanation can be found in the original paper. <br>
+## Layout
 
-<p align="center"><img src="https://miro.medium.com/max/1400/1*o8PMTWmT1XK1jdSK59QrYQ.png" width="100%" alt=""/></p>
+```
+src/sdc/        the package (see docs/DESIGN.md section 3)
+tests/          pytest tests
+docs/           design and documentation
+```
 
-We minimize the mean squared error between Q and Q* , 
-but we have Q' slowly copy the parameters of Q .
-We can do so by periodically hard-copying over the parameters
+## Licence
 
-
-<br><br>
-
-## Overview
-- `Model/`: includes different trained models saved in an H5 format.
-- `Track/`: contains the structure of the track to easley train model on various tracks.
-- `Learning rate graphs/`: includes the graphical representation of the training (score & average score).
-
-
-## Requirements
-The code is developed using python 3.9.0 on Windows 10. NVIDIA GPU (GT 340M or above) ared needed to train and test. 
-See [`requirements.txt`](requirements.txt ) for other dependencies.
-
-
-
-### License
-This code is freely available for free non-commercial use, and may be redistributed under these conditions. 
-Please, see the [LICENSE](LICENSE) for further details. 
-Third-party datasets and softwares are subject to their respective licenses. 
-
-
-
+See [LICENSE](LICENSE). Free for non-commercial use.

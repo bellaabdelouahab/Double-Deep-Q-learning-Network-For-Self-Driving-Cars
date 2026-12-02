@@ -62,7 +62,7 @@ src/sdc/
   __main__.py          python -m sdc  (app)   |  python -m sdc train ... (headless)
   settings.py          dataclasses for every settings file + load/save + schema versions
   paths.py             data folder location (platformdirs, overridable)
-  geometry.py          Vec2, transforms, polylines, offsets, intersections
+  geometry.py          frames, segments, polylines, smoothing, offsets, projection (numpy arrays)
   sim/
     track.py           Track: centre line, widths, filled grid, signed distance field, checkpoints, progress
     track_gen.py       random track generator + cached track pool
@@ -604,9 +604,9 @@ Training runs in a separate process. The window receives stats and episodes thro
 
 ## 14. Repository, tooling, storage
 
-- **v1 legacy:** the current code gets its safety fixes, is tagged `v1-legacy` and stays runnable at that tag. The old `.h5` models belong to v1 and are not compatible with v2.
+- **v1 legacy:** the old code, with its safety fixes, lives on the `legacy-main` branch and the `v1-legacy` tag, and was removed from `main`. The old `.h5` models belong to v1 and are not compatible with v2.
 - **Git holds code, settings, sample tracks, car images and fonts only.** Runs, models and episode libraries live in the data folder and on the server, and are git-ignored.
-- `pyproject.toml` with optional extras: `[train]` (no TensorFlow pin, for the cloud), `[app]`, `[dev]`. Source in `src/sdc/`. A lock file pins exact versions for local development.
+- `pyproject.toml` with optional extras `[train]` (no TensorFlow pin, for the cloud) and `[app]`, plus a `dev` dependency group. Source in `src/sdc/`. uv manages the environment, and its universal `uv.lock` pins exact versions on every platform.
 - Python: 3.11 for local development; the package supports 3.10–3.12.
 - Dependencies: Keras 3, TensorFlow ≥ 2.16, numpy, numba, scipy (distance transform), Pillow, scikit-image (contours), Gymnasium, pyglet 2.1, websockets, platformdirs. Development only: pytest, ruff, Stable-Baselines3.
 - ruff (lint + format), pytest, type hints, and `logging` instead of `print`.
