@@ -93,8 +93,15 @@ class Lidar:
         self.mount = settings.mount or mount
         self.angles = beam_angles(settings.beams, settings.fov_deg)
 
-    def scan(self, track: Track, state: CarState, rng: np.random.Generator | None = None) -> Array:
-        """Distances in metres, shape (cars, beams). Pass `rng` to add noise and dropout."""
+    def scan(
+        self,
+        track: Track,
+        state: CarState,
+        rng: np.random.Generator | None = None,
+        noise: Array | None = None,
+    ) -> Array:
+        """Distances in metres, shape (cars, beams). Pass `rng` to add noise and dropout;
+        `noise` (cars,) replaces the setting's noise per car."""
         c, s = np.cos(state.yaw), np.sin(state.yaw)
         mx, my = self.mount
         x = state.x + c * mx - s * my
@@ -103,8 +110,9 @@ class Lidar:
         r = self.settings.max_range
         d = trace(track.sdf, ox, oy, track.resolution, x, y, state.yaw, self.angles, r)
         if rng is not None:
-            if self.settings.noise > 0:
-                d = d * (1 + self.settings.noise * rng.standard_normal(d.shape))
+            sigma = self.settings.noise if noise is None else np.asarray(noise)[:, None]
+            if np.any(sigma > 0):
+                d = d * (1 + sigma * rng.standard_normal(d.shape))
             if self.settings.dropout > 0:
                 d = np.where(rng.random(d.shape) < self.settings.dropout, r, d)
             d = np.clip(d, 0.0, r)

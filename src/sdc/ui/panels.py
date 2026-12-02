@@ -117,6 +117,9 @@ def car_tab(v: Viewer) -> Tab:
     body = Column(
         Heading("Profile"),
         info,
+        Heading("Physics"),
+        Toggle("Drift", v.env.settings.drift, v.set_drift),
+        Label("tyres slide, Space locks the rear", DIM),
         Heading("On the track"),
         Cycle("Cars", [str(n) for n in CAR_COUNTS], CAR_COUNTS.index(shown), set_cars),
         Label("each car starts somewhere else on the track", DIM),

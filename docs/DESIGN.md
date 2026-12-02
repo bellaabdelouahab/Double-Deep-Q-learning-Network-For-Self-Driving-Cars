@@ -659,6 +659,7 @@ Training runs in a separate process. The window receives stats and episodes thro
 1. Measure the real car (size, wheelbase, steering limit and rate, top speed) and write its car profile with an explicit footprint.
 2. Measure the real LiDAR's scan rate and the system's latency, and set them in the sim.
 3. Train with the **`hardware` observation profile** and domain randomisation over noise, latency, grip and mass around those values. No grip input and no map-relative features, so no localiser is needed on the robot.
+   As built: `EnvSettings.randomise` draws per episode and per car the mass, grip, power and steering-speed factors, the LiDAR noise and extra action and observation delays. The physics takes one parameter row per car, and the context carries the drawn mass (and grip in the `sim` profile). `experiments/hardening/sac_hardware.json` is the run.
 4. Run the policy in a ROS 2 node: subscribe to `/scan` (LiDAR), the IMU and wheel odometry, publish Ackermann drive commands.
 5. Hardware candidates: a 1:10 RC car, a 2D LiDAR (RPLIDAR class), a Raspberry Pi or Jetson. The policy is exported to ONNX or TFLite for the onboard computer.
 6. Optionally validate in Gazebo or F1TENTH Gym before hardware, using the same interface.

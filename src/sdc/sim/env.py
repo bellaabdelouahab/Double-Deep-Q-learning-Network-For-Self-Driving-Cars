@@ -58,6 +58,36 @@ class End(IntEnum):
 
 
 @dataclass(frozen=True)
+class RandomiseSettings(Settings):
+    """Domain randomisation (design section 16): each episode draws its car's numbers from
+    these ranges, as factors on the profile's, and its own sensor noise and delays."""
+
+    SCHEMA: ClassVar[int] = 1
+
+    mass: tuple[float, float] = (1.0, 1.0)
+    grip: tuple[float, float] = (1.0, 1.0)  # tyre friction
+    power: tuple[float, float] = (1.0, 1.0)  # acceleration and braking
+    steer_rate: tuple[float, float] = (1.0, 1.0)
+    lidar_noise: tuple[float, float] | None = None  # None: the LiDAR's own setting
+    extra_action_delay: int = 0  # up to this many steps on top of `action_delay`
+    extra_observation_delay: int = 0
+
+    def validate(self) -> None:
+        for name in ("mass", "grip", "power", "steer_rate"):
+            lo, hi = getattr(self, name)
+            if not 0 < lo <= hi:
+                raise SettingsError(f"randomise.{name} must be 0 < low <= high")
+        if self.lidar_noise is not None and not 0 <= self.lidar_noise[0] <= self.lidar_noise[1]:
+            raise SettingsError("randomise.lidar_noise must be 0 <= low <= high")
+        if self.extra_action_delay < 0 or self.extra_observation_delay < 0:
+            raise SettingsError("extra delays can't be negative")
+
+    @property
+    def active(self) -> bool:
+        return self != RandomiseSettings()
+
+
+@dataclass(frozen=True)
 class EnvSettings(Settings):
     SCHEMA: ClassVar[int] = 1
 
@@ -78,6 +108,7 @@ class EnvSettings(Settings):
     lidar: LidarSettings = field(default_factory=LidarSettings)
     rewards: RewardWeights = field(default_factory=RewardWeights)
     drift_reward: DriftSettings = field(default_factory=DriftSettings)
+    randomise: RandomiseSettings = field(default_factory=RandomiseSettings)
 
     def validate(self) -> None:
         if self.cars < 1:
@@ -158,6 +189,11 @@ class BatchedEnv:
         w = self.car_weights / np.abs(self.car_weights).sum(axis=1, keepdims=True)
         drift = np.where(self.car_drift, 1.0, -1.0)[:, None]
         car = np.repeat(self._car_part[None], self.n, axis=0)
+        if self.settings.randomise.active:  # the car's mass and grip, as drawn
+            p = self.params
+            car[:, 2] = p.mass * self.car_factors[:, 0] / REF_MASS - 1
+            if self.settings.observation == "sim":
+                car[:, 3] = p.mu * self.car_factors[:, 1] - 1
         return np.hstack([car, drift, w]).astype(np.float32)
 
     @property
@@ -182,7 +218,7 @@ class BatchedEnv:
         actions = np.clip(np.asarray(actions, dtype=np.float64).reshape(n, 3), -1, 1)
         actions[:, 2] = np.maximum(actions[:, 2], 0)
         self._actions.append(actions)
-        applied = self._actions[0]
+        applied = self._delayed(self._actions, self.action_delays)
         controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
         controls.handbrake[:] = applied[:, 2] > 0.5
 
@@ -195,15 +231,15 @@ class BatchedEnv:
         for _ in range(s.substeps):
             if mixed:  # each model steps its own cars
                 part = self.state.subset(drifting)
-                step_drift(part, drift_controls, self.drift, self.dt)
+                step_drift(part, drift_controls, self.car_drift_p[drifting], self.dt)
                 self.state.assign(drifting, part)
                 part = self.state.subset(gripping)
-                step_grip(part, grip_controls, self.grip, self.dt)
+                step_grip(part, grip_controls, self.car_grip_p[gripping], self.dt)
                 self.state.assign(gripping, part)
             elif drifting.all():
-                step_drift(self.state, controls, self.drift, self.dt)
+                step_drift(self.state, controls, self.car_drift_p, self.dt)
             else:
-                step_grip(self.state, controls, self.grip, self.dt)
+                step_grip(self.state, controls, self.car_grip_p, self.dt)
             hit = clearance(self.track, self.samples, self.state) <= 0
             if hit.any():
                 # stop the crashed cars where they hit instead of letting them drive on
@@ -284,11 +320,20 @@ class BatchedEnv:
         self.last_controls = np.zeros((n, 3))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
         self.car_drift: np.ndarray = np.full(n, s.drift)
-        zeros = np.zeros((n, 3))
-        self._actions: deque[Array] = deque([zeros] * (s.action_delay + 1), s.action_delay + 1)
+        # per car: packed physics, the factors they were drawn with (mass, grip, power,
+        # steer rate), LiDAR noise and delays; all the profile's own without randomisation
+        self.car_grip_p: Array = np.tile(self.grip, (n, 1))
+        self.car_drift_p: Array = np.tile(self.drift, (n, 1))
+        self.car_factors: Array = np.ones((n, 4))
+        self.car_noise: Array = np.full(n, s.lidar.noise)
+        self.action_delays: np.ndarray = np.full(n, s.action_delay)
+        self.observation_delays: np.ndarray = np.full(n, s.observation_delay)
+        r = s.randomise
+        size = s.action_delay + r.extra_action_delay + 1
+        self._actions: deque[Array] = deque([np.zeros((n, 3)) for _ in range(size)], size)
+        size = s.observation_delay + r.extra_observation_delay + 1
         empty = np.zeros((n, self.obs_size), dtype=np.float32)
-        size = s.observation_delay + 1
-        self._obs: deque[np.ndarray] = deque([empty] * size, size)
+        self._obs: deque[np.ndarray] = deque([empty.copy() for _ in range(size)], size)
 
     def _reset_cars(self, mask: np.ndarray) -> None:
         s, track, k = self.settings, self.track, int(mask.sum())
@@ -320,6 +365,8 @@ class BatchedEnv:
         self.segment[mask] = -1
         if self.sampler is not None:
             self.car_weights[mask], self.car_drift[mask] = self.sampler(self.rng, k)
+        if s.randomise.active:
+            self._randomise(mask, k)
         seg, arc, lat = track.project_many(
             self.state.x[mask], self.state.y[mask], self.segment[mask]
         )
@@ -347,7 +394,9 @@ class BatchedEnv:
         """Build the current observation and push it into the delay line."""
         s, p, st = self.settings, self.params, self.state
         if scan_mask.any():
-            self.scan[scan_mask] = self.lidar.scan(self.track, st.subset(scan_mask), self.rng)
+            self.scan[scan_mask] = self.lidar.scan(
+                self.track, st.subset(scan_mask), self.rng, self.car_noise[scan_mask]
+            )
 
         parts = [
             self.scan / s.lidar.max_range,
@@ -374,7 +423,37 @@ class BatchedEnv:
         return obs
 
     def _delayed_obs(self) -> np.ndarray:
-        return self._obs[0].copy()
+        return self._delayed(self._obs, self.observation_delays).copy()
+
+    def _delayed(self, line: deque[np.ndarray], delays: np.ndarray) -> np.ndarray:
+        """Each car's row from `delays` steps back; the newest entry is last."""
+        if len(line) == 1 or (delays == len(line) - 1).all():
+            return line[0]
+        return np.stack(line)[len(line) - 1 - delays, np.arange(self.n)]
+
+    def _randomise(self, mask: np.ndarray, k: int) -> None:
+        s, r, rng = self.settings, self.settings.randomise, self.rng
+        f = np.column_stack(
+            [rng.uniform(*lo_hi, k) for lo_hi in (r.mass, r.grip, r.power, r.steer_rate)]
+        )
+        mass, grip, power, steer = f.T
+        self.car_factors[mask] = f
+        g = np.tile(self.grip, (k, 1))  # see grip_params and drift_params for the order
+        g[:, 3] *= steer
+        g[:, 6:8] *= power[:, None]
+        self.car_grip_p[mask] = g
+        d = np.tile(self.drift, (k, 1))
+        d[:, 3:5] *= mass[:, None]  # mass and yaw inertia
+        d[:, 5] *= grip
+        d[:, 9] *= steer
+        d[:, 12:14] *= power[:, None]
+        self.car_drift_p[mask] = d
+        if r.lidar_noise is not None:
+            self.car_noise[mask] = rng.uniform(*r.lidar_noise, k)
+        self.action_delays[mask] = s.action_delay + rng.integers(0, r.extra_action_delay + 1, k)
+        self.observation_delays[mask] = s.observation_delay + rng.integers(
+            0, r.extra_observation_delay + 1, k
+        )
 
     def _make_car_context(self) -> Array:
         """The car's part of the context; drift on/off and the reward weights follow it."""

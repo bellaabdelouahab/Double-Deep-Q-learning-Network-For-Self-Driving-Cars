@@ -39,7 +39,8 @@ experiments so they don't mix with the user's own runs.
 | 7: library | done: evaluation drives recorded, Library panel, `sdc runs/replay/import` |
 | 8: cloud | skipped for now (the user's call; maybe later with JAX) |
 | 9: generalist | done: per-episode drift and weights, relabelling, 3-stage curriculum; car profiles still fixed |
-| 10-11: hardening, ROS | later |
+| 10: hardening | done: per-car physics, `randomise` (mass, grip, power, steering, LiDAR noise, delays); hardware run config |
+| 11: ROS | later |
 
 ## Current work: stable DDQN training
 

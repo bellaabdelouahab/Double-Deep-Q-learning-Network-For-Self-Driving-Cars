@@ -229,6 +229,12 @@ class Viewer(pyglet.window.Window):
         kind = "loop" if spec.closed else "open track"
         self.draw_status = f"saved {kind} {name}, {track.length:.0f} m"
 
+    def set_drift(self, on: bool) -> None:
+        """Drift physics for the cars here: tyres slide and the handbrake locks the rear."""
+        env = self.env
+        env.settings = env.settings.replace(drift=on)
+        env.car_drift[:] = on
+
     def set_cars(self, n: int) -> None:
         """How many cars share the track here. Training uses its own number."""
         if self.training is not None or n == self.env.n:
