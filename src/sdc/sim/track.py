@@ -100,7 +100,7 @@ def find_problems(
     length = cum[-1]
     s = cum[: len(p)]
     tree = cKDTree(p)
-    reach = float(w.max()) + margin
+    reach = float(np.max(w)) + margin
     if start:
         near = tree.query_ball_point(p[start:], r=reach)
         pairs = sorted({(min(i, j), max(i, j)) for i, js in enumerate(near, start) for j in js})

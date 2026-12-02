@@ -65,7 +65,8 @@ def car_texture(car: Car) -> tuple[pyglet.image.AbstractImage, tuple[float, floa
     alpha = np.asarray(img)[:, :, 3] > car.profile.footprint_alpha * 255
     rows, cols = np.nonzero(alpha)
     h = img.height
-    box = (cols.min(), h - 1 - rows.max(), cols.max() - cols.min() + 1, rows.max() - rows.min() + 1)
+    r0, r1, c0, c1 = int(np.min(rows)), int(np.max(rows)), int(np.min(cols)), int(np.max(cols))
+    box = (c0, h - 1 - r1, c1 - c0 + 1, r1 - r0 + 1)
     raw = pyglet.image.ImageData(img.width, img.height, "RGBA", img.tobytes(), -img.width * 4)
     return raw, tuple(float(v) for v in box)  # type: ignore[return-value]
 

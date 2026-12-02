@@ -190,8 +190,8 @@ def footprint_from_image(
     simple = simple[:-1]  # approximate_polygon repeats the first point at the end
 
     rows, cols = np.nonzero(mask)
-    top, bottom = rows.min(), rows.max() + 1
-    left, right = cols.min(), cols.max() + 1
+    top, bottom = int(np.min(rows)), int(np.max(rows)) + 1
+    left, right = int(np.min(cols)), int(np.max(cols)) + 1
     r = simple[:, 0] - 1  # undo the padding
     c = simple[:, 1] - 1
     x = ((top + bottom) / 2 - r) / (bottom - top) * length  # image up = car forward
