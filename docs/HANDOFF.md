@@ -59,31 +59,34 @@ evaluations, e.g. 2.20 -> 0.09 -> 1.46 laps in one run.
   step of good driving is worth ~0.015 and a crash -0.9. The 30 action values differ by far
   less than the network's noise, so the greedy action flips with each update. Training logs
   show mean Q ~0.01 and loss ~0.0004.
-- **Experiment in progress:** `reward_scale` (branch `phase-3/stable-training`, not merged)
-  multiplies rewards for learning only. Early results at x10, compared at the same point:
+- **Reward scaling works.** `reward_scale` (branch `phase-3/stable-training`, not merged)
+  multiplies rewards for learning only. Results at x10 (lr 1e-4) to 400k, evaluations every
+  50k from 200k to 400k (laps):
 
-  | run | 50k | 100k | 150k | 200k |
-  |---|---|---|---|---|
-  | scale10_s0 | 0.01 | 1.04 | 0.96 | 1.35 |
-  | scale10_s2 | 0.04 | 1.03 | 1.37 | 2.20 |
-  | lr_s0 (baseline) | 0.00 | 0.05 | 0.01 | 2.11 |
+  | run | 200k | 250k | 300k | 350k | 400k | final crash rate |
+  |---|---|---|---|---|---|---|
+  | scale10_s0 | 1.35 | 0.66 | 2.38 | 1.36 | 3.02 | 6% |
+  | scale10_s2 | 2.20 | 2.35 | 3.24 | 2.92 | 2.94 | 25% |
+  | lr_s0 (baseline, no scaling) | 2.11 | 0.00 | 0.62 | 1.16 | 1.11 | 94% |
 
-  It learns much earlier; whether it stays stable to 400k is not known yet. `scale10_s1` died
-  at start-up (probably out of memory while another job ran) and needs rerunning.
+  Scaling roughly doubles the final score (about 3.0 laps against 1.1-1.6 for every baseline)
+  and learns about 100k transitions earlier. Seed 0 still dips mid-run, so it isn't fully
+  stable yet.
 
 **Next steps**
 
-1. Run `scale10_s0..2` and `lr_s0..2` to 400k (settings in `experiments/stability`). On a
-   4-core machine run at most 3 at once; each takes ~2-3 GB of RAM.
-2. Rescore every run's best and final policy over 128 episodes:
-   `uv run python experiments/stability/rescore.py $SDC_DATA_DIR/runs scale10_s0 ...`
-3. Judge on the final policy's 128-episode score and on how much the score moves between the
-   last few evaluations, across seeds; not on one 16-episode evaluation.
-4. If x10 helps, try x30 too, then make the winner the default (with lr 1e-4) and merge.
-5. Still unstable? Options not tried yet: keep an exponential moving average of the online
-   weights for acting and evaluation only (smooths churn without slowing the targets, unlike
-   the soft target that failed); fewer actions (the 15 handbrake actions mostly duplicate
-   braking in the grip model); more evaluation episodes (`eval_cars` 8).
+1. Rerun `scale10_s1` (it died at start-up from memory pressure). On a 4-core machine run at
+   most 3 jobs at once; each takes ~2-3 GB of RAM.
+2. Try `reward_scale` 30.
+3. Try an exponential moving average of the online weights, for acting and evaluation only, to
+   remove the remaining dips. It smooths churn without slowing the targets, unlike the soft
+   target that failed.
+4. Rescore the candidates' best and final policies over 128 episodes
+   (`uv run python experiments/stability/rescore.py $SDC_DATA_DIR/runs RUN ...`) and judge on
+   the final 128-episode score and how much the last few evaluations move, across seeds.
+5. Make the winner the default (with lr 1e-4) and merge `phase-3/stable-training`.
+6. Still unstable after that? Not tried yet: fewer actions (the 15 handbrake actions mostly
+   duplicate braking in the grip model); more evaluation episodes (`eval_cars` 8).
 
 ## Branches
 
