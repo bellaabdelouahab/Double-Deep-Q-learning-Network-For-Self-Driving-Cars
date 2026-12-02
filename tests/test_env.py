@@ -274,3 +274,14 @@ def test_sb3_vec_env_reports_terminal_observations(car, ring):
             break
     assert done.all()
     assert all("terminal_observation" in i and not i["TimeLimit.truncated"] for i in infos)
+
+
+def test_set_rewards_changes_reward_and_context():
+    env = BatchedEnv(Car.builtin(), TrackPool(1, seed=3).tracks[0], EnvSettings(cars=2), seed=0)
+    env.reset()
+    before = env.context.copy()
+    env.set_rewards(RewardWeights(progress=1, speed=0.5, time=0.05, crash=10, drift=0))
+    assert not np.allclose(env.context, before)
+    assert np.allclose(env.context[:, -5:], env.weights / np.abs(env.weights).sum())
+    out = env.step(np.zeros((2, 3)))
+    assert np.allclose(out.reward, rewards.combine(out.terms, env.weights))

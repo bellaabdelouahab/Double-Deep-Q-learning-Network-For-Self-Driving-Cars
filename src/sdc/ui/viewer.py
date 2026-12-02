@@ -1,13 +1,14 @@
 """Viewer: watch a policy drive. Track, cars, the focused car's LiDAR and a status line.
 
 Mouse: wheel zooms at the cursor, drag pans. Keys: F fit the track, C follow the focused car,
-Tab next car, N next track, P pause, Esc quit. In drive mode you drive car 1 with the arrows
-and Space (handbrake); a policy, if given, drives the others.
+Tab next car, N next track, P pause, 1-5 menu panels, Esc close the panel or quit. In drive
+mode you drive car 1 with the arrows and Space (handbrake); a policy, if given, drives the others.
 """
 
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -16,13 +17,16 @@ from PIL import Image
 from pyglet import shapes
 from pyglet.math import Mat4, Vec3
 
-from sdc.agents.ddqn import DDQN
+from sdc.agents.ddqn import DDQN, DDQNSettings
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 from sdc.ui.camera import Camera
 from sdc.ui.drive import Keys, keyboard_controls
+from sdc.ui.input import InputRouter
+from sdc.ui.menu import BottomMenu
+from sdc.ui.panels import tabs
 
 BACKGROUND = (32, 34, 38, 255)
 ROAD = (70, 72, 78)
@@ -30,6 +34,7 @@ WALL = (230, 230, 230, 255)
 BEAM = (80, 220, 255)
 WALL_PX = 2.0  # wall thickness on screen, whatever the zoom
 FOLLOW_ZOOM = 4.0  # zoom used when following starts from further out
+MAX_STEP_TIME = 0.012  # seconds of stepping per tick at "max" speed, so the window stays smooth
 
 
 def car_texture(car: Car) -> tuple[pyglet.image.AbstractImage, tuple[float, float, float, float]]:
@@ -57,6 +62,10 @@ class Viewer(pyglet.window.Window):
         self.track_index = 0
         self.focus = 0
         self.paused = False
+        self.speed = 1  # steps per tick, 0 = as many as fit
+        self.show_sensors = True
+        self.ui_setting = 1.0
+        self.last_terms = np.zeros(5)
         self.obs = env.reset(track=tracks[0])
         self.texture, self.box = car_texture(env.car)
         bx, by, bw, bh = self.box
@@ -71,13 +80,66 @@ class Viewer(pyglet.window.Window):
         self.hits = [shapes.Circle(0, 0, 2.5, color=BEAM, batch=self.dynamic) for _ in self.beams]
         self.cars = [pyglet.sprite.Sprite(self.texture, batch=self.dynamic) for _ in range(env.n)]
         pyglet.gl.glClearColor(*(c / 255 for c in BACKGROUND))
-        self.label = pyglet.text.Label("", x=12, y=12, color=(220, 220, 220, 255), font_size=12)
+        self.label = pyglet.text.Label("", x=12, y=12, color=(220, 220, 220, 255), dpi=96)
         self.laps = np.zeros(env.n)
         self.camera = Camera(self.width, self.height)
         self._build_track()
         self.fit()
+        self.menu = BottomMenu(tabs(self))
+        self.ui_batch = pyglet.graphics.Batch()
+        self.router = InputRouter(self.menu, CameraControls(self), Shortcuts(self))
+        self._layout_ui(rebuild=True)
         pyglet.clock.schedule_interval(self.tick, env.agent_dt)
         pyglet.clock.schedule_interval(self.animate, 1 / 60)
+
+    # --- actions (keys and menu) ---
+
+    def next_track(self) -> None:
+        self.track_index = (self.track_index + 1) % len(self.tracks)
+        self.obs = self.env.reset(track=self.tracks[self.track_index])
+        self._build_track()
+        self.fit()
+
+    def next_car(self) -> None:
+        self.focus = (self.focus + 1) % self.env.n
+
+    def set_paused(self, on: bool) -> None:
+        self.paused = on
+
+    def set_sensors(self, on: bool) -> None:
+        self.show_sensors = on
+        for shape in (*self.beams, *self.hits):
+            shape.visible = on
+
+    def set_human(self, on: bool) -> None:
+        self.human = on
+        if on:
+            self.focus = 0
+            self.follow(True)
+
+    # --- UI scale ---
+
+    @property
+    def ui_scale(self) -> float:
+        """Logical points to window pixels. Where pyglet already scales the window (macOS),
+        window and framebuffer sizes differ and we only add the user's setting."""
+        fb_width = self.get_framebuffer_size()[0] or self.width
+        return self.scale * self.width / fb_width * self.ui_setting
+
+    def set_ui_scale(self, setting: float) -> None:
+        self.ui_setting = setting
+        self._layout_ui(rebuild=True)
+
+    def _layout_ui(self, rebuild: bool = False) -> None:
+        ui = self.ui_scale
+        self.menu.layout(self.width, self.height, ui)
+        if rebuild:
+            self.menu.bar.delete()
+            if self.menu.panel is not None:
+                self.menu.panel.delete()
+            self.menu.build(self.ui_batch, None)
+        self.label.font_size = 10 * ui
+        self.label.position = (12 * ui, self.menu.height() + 10 * ui, 0)
 
     # --- camera ---
 
@@ -133,6 +195,15 @@ class Viewer(pyglet.window.Window):
     def tick(self, dt: float) -> None:
         if self.paused:
             return
+        if self.speed:
+            for _ in range(self.speed):
+                self.step()
+            return
+        start = time.perf_counter()
+        while time.perf_counter() - start < MAX_STEP_TIME:
+            self.step()
+
+    def step(self) -> None:
         env = self.env
         if self.agent is None:
             actions = np.zeros((env.n, 3))
@@ -144,6 +215,7 @@ class Viewer(pyglet.window.Window):
             actions[0] = keyboard_controls(pressed)
         out = env.step(actions)
         self.obs = out.obs
+        self.last_terms = out.terms[self.focus]
         done = out.terminated | out.truncated
         if done[self.focus]:
             self.last_end = f"last: {End(int(out.end[self.focus])).name.lower()} "
@@ -172,6 +244,8 @@ class Viewer(pyglet.window.Window):
             + ("   [paused]" if self.paused else "")
         )
         self.label.draw()
+        self.menu.update()
+        self.ui_batch.draw()
 
     def _place_cars(self) -> None:
         env, st, i = self.env, self.env.state, self.focus
@@ -200,33 +274,28 @@ class Viewer(pyglet.window.Window):
 
     # --- input ---
 
-    def on_key_press(self, symbol: int, modifiers: int) -> None:
-        key = pyglet.window.key
-        if symbol == key.P:
-            self.paused = not self.paused
-        elif symbol == key.TAB:
-            self.focus = (self.focus + 1) % self.env.n
-        elif symbol == key.N:
-            self.track_index = (self.track_index + 1) % len(self.tracks)
-            self.obs = self.env.reset(track=self.tracks[self.track_index])
-            self._build_track()
-            self.fit()
-        elif symbol == key.F:
-            self.fit()
-        elif symbol == key.C:
-            self.follow(not self.camera.following)
-        elif symbol == key.ESCAPE:
-            self.close()
+    # every event goes through the router: menu, then camera, then shortcuts (ui/input.py)
 
-    def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> None:
-        self.camera.zoom_at(1.15**scroll_y, x, y)
+    def on_key_press(self, symbol: int, modifiers: int) -> None:
+        self.router.dispatch("on_key_press", symbol, modifiers)
+
+    def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
+        self.router.dispatch("on_mouse_press", x, y, button, modifiers)
 
     def on_mouse_drag(self, x: int, y: int, dx: int, dy: int, buttons: int, mods: int) -> None:
-        self.camera.pan(dx, dy)
+        self.router.dispatch("on_mouse_drag", x, y, dx, dy, buttons, mods)
+
+    def on_mouse_release(self, x: int, y: int, button: int, modifiers: int) -> None:
+        self.router.dispatch("on_mouse_release", x, y, button, modifiers)
+
+    def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> None:
+        self.router.dispatch("on_mouse_scroll", x, y, scroll_x, scroll_y)
 
     def on_resize(self, width: int, height: int) -> None:
         super().on_resize(width, height)
         self.camera.resize(width, height)
+        if hasattr(self, "menu"):
+            self._layout_ui()
 
     def frame(self) -> Image.Image:
         """The current window contents."""
@@ -237,6 +306,45 @@ class Viewer(pyglet.window.Window):
         return Image.frombytes("RGBA", (data.width, data.height), raw).transpose(
             Image.Transpose.FLIP_TOP_BOTTOM
         )
+
+
+class CameraControls:
+    """Input layer: wheel zooms at the cursor, a drag on the world pans."""
+
+    def __init__(self, viewer: Viewer) -> None:
+        self.viewer = viewer
+
+    def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> bool:
+        return True  # take the press so the drag that follows comes here
+
+    def on_mouse_drag(self, x: int, y: int, dx: int, dy: int, *_: int) -> None:
+        self.viewer.camera.pan(dx, dy)
+
+    def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> bool:
+        self.viewer.camera.zoom_at(1.15**scroll_y, x, y)
+        return True
+
+
+class Shortcuts:
+    """Input layer: global keys, last in line."""
+
+    def __init__(self, viewer: Viewer) -> None:
+        self.viewer = viewer
+
+    def on_key_press(self, symbol: int, modifiers: int) -> bool:
+        v, key = self.viewer, pyglet.window.key
+        actions = {
+            key.P: lambda: v.set_paused(not v.paused),
+            key.TAB: v.next_car,
+            key.N: v.next_track,
+            key.F: v.fit,
+            key.C: lambda: v.follow(not v.camera.following),
+            key.ESCAPE: v.close,
+        }
+        if symbol not in actions:
+            return False
+        actions[symbol]()
+        return True
 
 
 def watch(
@@ -255,7 +363,8 @@ def watch(
     env = BatchedEnv(car, tracks[0], EnvSettings(cars=cars), seed=seed)
     agent = None
     if policy is not None:
-        agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS))
+        playing = DDQNSettings(batch_size=1, replay_size=1)  # no learning, no replay memory
+        agent = DDQN(env.obs_size, env.context_size, len(DISCRETE_ACTIONS), playing)
         agent.load_policy(policy)
     viewer = Viewer(env, agent, tracks, human)
     viewer.follow(follow or human)
