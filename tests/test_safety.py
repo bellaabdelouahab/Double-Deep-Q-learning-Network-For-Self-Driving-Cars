@@ -1,0 +1,65 @@
+import numpy as np
+import pytest
+
+from sdc.settings import SettingsError
+from sdc.sim.car import Car
+from sdc.sim.env import BatchedEnv, EnvSettings
+from sdc.sim.lidar import LidarSettings
+from sdc.sim.obstacles import ObstacleSettings, with_obstacles
+from sdc.sim.safety import SafetySettings, clearance, guard
+from sdc.sim.track import Track, TrackSpec
+from sdc.sim.track_gen import TrackPool
+
+LANE = Track(
+    TrackSpec(
+        id="lane", centerline=[(x, 0.0) for x in range(0, 31)], width=[2.0] * 31, closed=False
+    )
+)
+
+
+def lane_env(x, speed):
+    """Two cars on a straight lane facing its far end, `x` metres along, at `speed`."""
+    s = EnvSettings(cars=2, both_directions=False, lidar=LidarSettings(noise=0.0, scan_hz=20.0))
+    env = BatchedEnv(Car.builtin(), LANE, s, seed=0)
+    env.reset()
+    env.state.x[:], env.state.y[:], env.state.yaw[:] = x, 0.0, 0.0
+    env.state.vx[:] = speed
+    env.step(np.zeros((2, 3)))  # a fresh scan from there
+    return env
+
+
+def test_obstacles_are_walls_the_track_never_had():
+    track = TrackPool(1, seed=3).tracks[0]
+    start = track.pose_at(0.0)
+    rocky = with_obstacles(
+        track, 6, (0.25, 0.25), np.random.default_rng(0), np.array([[start.x, start.y]])
+    )
+    assert track.free.sum() - rocky.free.sum() > 6 * 50  # six discs of ~78 cells
+    assert (rocky.sdf <= track.sdf + 1e-9).all() and track.sdf is not rocky.sdf
+    assert rocky.distance(np.array([[start.x, start.y]]))[0] > 0.3  # kept clear
+
+
+def test_training_meets_new_layouts_and_never_starts_on_one():
+    o = ObstacleSettings(per_10m=1.0, every_seconds=1.0)
+    env = BatchedEnv(
+        Car.builtin(), TrackPool(1, seed=3).tracks[0], EnvSettings(cars=8, obstacles=o), seed=0
+    )
+    env.reset()
+    first = env.track.sdf
+    assert (env.track.distance(np.column_stack([env.state.x, env.state.y])) > 0.3).all()
+    for _ in range(20):  # one second at 20 Hz
+        env.step(np.zeros((8, 3)))
+    assert env.track.sdf is not first and env.bare_track.free.sum() > env.track.free.sum()
+
+
+def test_the_guard_brakes_only_when_it_could_not_stop_otherwise():
+    near = lane_env(np.array([26.0, 26.0]), np.array([6.0, 1.0]))
+    gap = clearance(near, 0.1)
+    assert ((gap > 2.5) & (gap < 4)).all()  # the lane's end, past the nose
+    controls, brake = guard(near, np.tile([0.0, 1.0, 1.0], (2, 1)), SafetySettings())
+    assert brake.tolist() == [True, False]  # 6 m/s needs ~3.6 m, 1 m/s half a metre
+    assert controls[0].tolist() == [0.0, -1.0, 0.0] and controls[1].tolist() == [0.0, 1.0, 1.0]
+    far = lane_env(np.array([5.0, 5.0]), np.array([6.0, 6.0]))
+    assert not guard(far, np.zeros((2, 3)), SafetySettings())[1].any()
+    with pytest.raises(SettingsError):
+        SafetySettings(grip_share=0.0).validate()
