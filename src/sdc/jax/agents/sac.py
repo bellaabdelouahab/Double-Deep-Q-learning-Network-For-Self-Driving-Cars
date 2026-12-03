@@ -54,6 +54,23 @@ def keras_weights(params: Params) -> list[np.ndarray]:
     return out
 
 
+def from_keras(weights: list[np.ndarray], like: Params) -> Params:
+    """Keras weights in `agents.sac.mlp`'s order (`net.get_weights()`) as params shaped like
+    `like`, the inverse of `keras_weights`."""
+    out: Params = []
+    flat = iter(weights)
+    for layer in like:
+        keys = ("kernel", "bias") if "kernel" in layer else ("gamma", "beta")
+        out.append({k: jnp.asarray(next(flat), jnp.float32) for k in keys})
+    if next(flat, None) is not None:
+        raise ValueError("more Keras weights than layers")
+    for new, old in zip(out, like, strict=True):
+        for k, v in new.items():
+            if v.shape != old[k].shape:
+                raise ValueError(f"weights of shape {v.shape} don't fit {old[k].shape}")
+    return out
+
+
 class State(NamedTuple):
     actor: Params
     critics: tuple[Params, Params]

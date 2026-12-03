@@ -26,6 +26,7 @@ import numpy as np
 import tensorflow as tf
 
 from sdc.agents.base import Transitions, WeightSampler, relabel
+from sdc.agents.nets import fit, load_model_weights, load_weights, mlp, widen_columns
 from sdc.settings import Migrations, Settings, SettingsError
 from sdc.sim import rewards
 
@@ -121,18 +122,10 @@ class Replay:
     def load(self, path: Path) -> None:
         with np.load(path) as data:
             n = min(len(data["action"]), self.capacity)
-            for f in self._fields:
-                getattr(self, f)[:n] = data[f][-n:]
+            for f in self._fields:  # older runs: a narrower context, fewer reward terms
+                target = getattr(self, f)
+                target[:n] = widen_columns(data[f][-n:], target.shape[-1])
         self.size, self.next = n, n % self.capacity
-
-
-def mlp(inputs: int, outputs: int, hidden: tuple[int, ...]) -> keras.Model:
-    x = x_in = keras.Input((inputs,))
-    for units in hidden:
-        x = keras.layers.Dense(units)(x)
-        x = keras.layers.LayerNormalization()(x)
-        x = keras.layers.ReLU()(x)
-    return keras.Model(x_in, keras.layers.Dense(outputs)(x))
 
 
 class SAC:
@@ -148,6 +141,7 @@ class SAC:
         self.settings = s = settings or SACSettings()
         self.rng = np.random.default_rng(seed)
         keras.utils.set_random_seed(seed)
+        self.obs_size, self.context_size = obs_size, context_size
         self.noise = tf.random.Generator.from_seed(seed)
         inputs = obs_size + context_size
         self.actor = mlp(inputs, 2 * CONTROLS, s.hidden)  # mean and log std per control
@@ -199,7 +193,8 @@ class SAC:
         """Squashed actions in [-1, 1], (cars, 3). Random until learning starts."""
         if not deterministic and not self.ready():
             return self.rng.uniform(-1, 1, (len(obs), CONTROLS)).astype(np.float32)
-        x = tf.constant(np.hstack([obs, context]), tf.float32)
+        # a policy trained before reward terms were added sees just the context it knew
+        x = tf.constant(np.hstack([obs, context[:, : self.context_size]]), tf.float32)
         return (self._mean(x) if deterministic else self._sample(x)).numpy()
 
     def env_actions(self, action: np.ndarray) -> np.ndarray:
@@ -306,6 +301,11 @@ class SAC:
     def _optimizers(self) -> dict[str, keras.optimizers.Optimizer]:
         return {"actor": self.actor_opt, "critic": self.critic_opt, "alpha": self.alpha_opt}
 
+    @staticmethod
+    def _trailing(name: str) -> int:
+        """Inputs after the context: the critics' action."""
+        return 0 if name in ("actor", "alpha") else CONTROLS
+
     def save_state(self, folder: Path, replay: bool = True) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         for name, net in self._nets().items():
@@ -325,22 +325,31 @@ class SAC:
             self.replay.save(folder / "replay.npz")
 
     def load_state(self, folder: Path) -> None:
-        for name, net in self._nets().items():
-            net.load_weights(folder / f"{name}.weights.h5")
+        """Resume from `save_state`, also one saved before reward terms were added: its
+        first layers get zero weights for the new context columns, which changes nothing."""
+        self.warm_start(folder)
         for name, opt in self._optimizers().items():
             with np.load(folder / f"{name}_optimizer.npz") as data:
-                for v, key in zip(opt.variables, data.files, strict=True):
-                    v.assign(data[key])
+                saved = [data[key] for key in data.files]
+            like = [v.numpy() for v in opt.variables]
+            for v, value in zip(opt.variables, fit(saved, like, self._trailing(name)), strict=True):
+                v.assign(value)
         counters = json.loads((folder / "agent.json").read_text())
         self.transitions, self.updates = counters["transitions"], counters["updates"]
-        self.log_alpha.assign(counters["log_alpha"])
         self.rng.bit_generator.state = counters["rng"]
         self.noise.state.assign(np.array(counters["noise"], dtype=np.int64))
         if (folder / "replay.npz").exists():
             self.replay.load(folder / "replay.npz")
 
+    def warm_start(self, folder: Path) -> None:
+        """Only the networks and alpha from a `save_state` folder, to start a new run from a
+        trained one: no counters, optimiser state or replay."""
+        for name, net in self._nets().items():
+            load_weights(net, folder / f"{name}.weights.h5", self._trailing(name))
+        self.log_alpha.assign(json.loads((folder / "agent.json").read_text())["log_alpha"])
+
     def save_policy(self, path: Path) -> None:
         self.actor.save(path)
 
     def load_policy(self, path: Path) -> None:
-        self.actor.set_weights(keras.models.load_model(path, safe_mode=True).get_weights())
+        load_model_weights(self.actor, path)

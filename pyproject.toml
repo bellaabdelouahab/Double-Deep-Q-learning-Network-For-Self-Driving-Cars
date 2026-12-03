@@ -77,7 +77,9 @@ module = ["scipy.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["skimage.*", "stable_baselines3.*", "keras.*", "tensorflow.*", "pyglet.*", "optax.*"]
+module = [
+    "skimage.*", "stable_baselines3.*", "keras.*", "tensorflow.*", "pyglet.*", "optax.*", "h5py.*"
+]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

@@ -5,6 +5,10 @@ leaves the device, then makes that many transitions' worth of updates. Only logs
 evaluations and checkpoints come back to the host. Evaluation runs the exported actor on the
 NumPy env, so a JAX-trained policy is scored by the reference simulator, the way every other
 run is, and its run folder is like any other (`best.keras`, `eval.csv`, `train.csv`).
+
+Checkpoints from before reward terms were added (a narrower context) resume with zero weights
+for the new context columns, and `init_from` starts a new run from another one's networks,
+saved by this trainer or by the Keras one.
 """
 
 from __future__ import annotations
@@ -15,14 +19,15 @@ import logging
 import shutil
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from sdc.agents import sac as keras_sac
-from sdc.jax.agents.sac import SAC, Batch, keras_weights
+from sdc.agents.nets import fit, widen_rows
+from sdc.jax.agents.sac import SAC, Batch, State, from_keras, keras_weights
 from sdc.jax.sim import JaxEnv
 from sdc.jax.training import generalist
 from sdc.settings import SettingsError
@@ -33,7 +38,7 @@ from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 from sdc.training.context import Curriculum
 from sdc.training.library import EvalRecorder
-from sdc.training.trainer import TrainSettings, evaluate, track_file
+from sdc.training.trainer import TrainSettings, evaluate, init_run, track_file
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +57,23 @@ class Replay:
             "weights": jnp.zeros((capacity, len(rewards.TERMS)), jnp.float32),
             "terminated": jnp.zeros(capacity, jnp.float32),
         }
+
+
+def widened(saved: list[np.ndarray], like: Any) -> list[np.ndarray]:
+    """Checkpoint leaves for the tree `like`. The agent's first-layer kernels, and their Adam
+    moments, from before reward terms were added get zero rows for the new context columns:
+    at the end of the actor's inputs, before the action in the critics'."""
+    paths = jax.tree_util.tree_flatten_with_path(like)[0]
+    if len(paths) != len(saved):
+        raise SettingsError(f"a checkpoint of {len(saved)} arrays doesn't fit {len(paths)}")
+    out = []
+    for (path, leaf), array in zip(paths, saved, strict=True):
+        key = jax.tree_util.keystr(path)
+        if array.shape != leaf.shape and key.startswith("['sac']"):
+            critic = ".critic" in key or ".target" in key
+            array = widen_rows(array, leaf.shape[0], keras_sac.CONTROLS if critic else 0)
+        out.append(array)
+    return out
 
 
 class JaxTrainer:
@@ -120,6 +142,8 @@ class JaxTrainer:
             self._resume()
             if self.curriculum is not None:
                 self.curriculum.stage = int(self.carry["stage"])
+        elif s.init_from is not None:
+            self._warm_start(s.init_from)
 
     def _episode_weights(self, stage: jax.Array | int, key: jax.Array) -> jax.Array:
         """Reward weights for every car starting an episode at a curriculum stage, (cars, T);
@@ -343,8 +367,7 @@ class JaxTrainer:
         folder = self.folder / "checkpoint"
         like = self._saved()
         like["key"] = jax.random.key_data(like["key"])
-        with np.load(folder / "state.npz") as data:
-            leaves = [jnp.asarray(data[f"arr_{i}"]) for i in range(len(data.files))]
+        leaves = [jnp.asarray(a) for a in widened(self._leaves(folder), like)]
         loaded = jax.tree.unflatten(jax.tree.structure(like), leaves)
         loaded["key"] = jax.random.wrap_key_data(loaded["key"])
         # the replay starts empty again: it refills before learning resumes
@@ -354,6 +377,55 @@ class JaxTrainer:
         for k, v in counters.items():
             setattr(self, k, v)
         log.info("resumed %s at %d transitions", self.folder, self.transitions)
+
+    @staticmethod
+    def _leaves(folder: Path) -> list[np.ndarray]:
+        with np.load(folder / "state.npz") as data:
+            return [data[f"arr_{i}"] for i in range(len(data.files))]
+
+    def _warm_start(self, name: str) -> None:
+        """The networks and alpha of the run `name` (this trainer's, or the Keras one's, or
+        just its best actor), with fresh optimisers, counters and replay."""
+        folder = init_run(name)
+        st = cast(State, self.carry["sac"])
+        checkpoint = folder / "checkpoint"
+        if (checkpoint / "state.npz").exists():  # a JAX run; its cars may differ, not its agent
+            like = self._saved()
+            like["key"] = jax.random.key_data(like["key"])
+            leaves = widened(self._leaves(checkpoint), like)
+            source = jax.tree.unflatten(jax.tree.structure(like), leaves)["sac"]
+            fresh = jax.tree.leaves((st.actor, st.critics, st.targets, st.log_alpha))
+            saved = jax.tree.leaves(
+                (source.actor, source.critics, source.targets, source.log_alpha)
+            )
+            weights = jax.tree.unflatten(
+                jax.tree.structure((st.actor, st.critics, st.targets, st.log_alpha)),
+                [jnp.asarray(a) for a in fit(saved, [np.asarray(f) for f in fresh])],
+            )
+            actor, critics, targets, log_alpha = weights
+        elif (checkpoint / "actor.weights.h5").exists():  # a Keras SAC run
+            player = self.player
+            player.warm_start(checkpoint)
+            actor = from_keras(player.actor.get_weights(), st.actor)
+            critics = tuple(
+                from_keras(n.get_weights(), p)
+                for n, p in zip(player.critics, st.critics, strict=True)
+            )
+            targets = tuple(
+                from_keras(n.get_weights(), p)
+                for n, p in zip(player.targets, st.targets, strict=True)
+            )
+            log_alpha = jnp.asarray(player.log_alpha.numpy())
+        elif (folder / "best.keras").exists():
+            self.player.load_policy(folder / "best.keras")
+            actor = from_keras(self.player.actor.get_weights(), st.actor)
+            critics, targets, log_alpha = st.critics, st.targets, st.log_alpha
+        else:
+            raise SettingsError(f"init_from: {name!r} has no SAC to start from")
+        self.carry["sac"] = st._replace(
+            actor=actor, critics=critics, targets=targets, log_alpha=log_alpha
+        )
+        log.info("starting from the networks of %s", name)
 
     def _write(self, name: str, row: dict[str, Any]) -> None:
         path = self.folder / name

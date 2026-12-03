@@ -259,3 +259,91 @@ def test_generalist_trains_advances_and_resumes(tmp_path) -> None:
     assert again.transitions >= 3_000
     assert again.curriculum is not None and again.curriculum.name == "weights sampled"
     assert np.asarray(again.carry["weights"]) == pytest.approx(weights)
+
+
+def small_jax_run(**kw):
+    from sdc.training.trainer import TrainSettings
+
+    with open("experiments/jax/drift_gpu.json") as f:
+        s = TrainSettings.from_dict(json.load(f))
+    return s.replace(
+        transitions=3_000,
+        train_tracks=1,
+        eval_tracks=1,
+        eval_cars=1,
+        jax=s.jax.replace(cars=16, steps_per_call=4),
+        sac=s.sac.replace(batch_size=64, replay_size=1_000, learning_starts=64, hidden=(16, 16)),
+        **kw,
+    )
+
+
+def first_kernel(key: str) -> bool:
+    return key.startswith("['sac']") and key.endswith("[0]['kernel']")
+
+
+def test_old_checkpoints_resume_and_seed_new_runs(tmp_path, monkeypatch) -> None:
+    """A checkpoint from before the comfort terms (2 fewer context columns) resumes with
+    the same outputs, and new runs start from it or from a Keras run."""
+    from sdc.agents.sac import SAC as Player  # noqa: N811
+    from sdc.jax.agents.sac import mlp
+    from sdc.jax.training.trainer import JaxTrainer
+    from sdc.paths import runs_dir
+
+    monkeypatch.setenv("SDC_DATA_DIR", str(tmp_path / "data"))
+    s = small_jax_run()
+    old = JaxTrainer(runs_dir() / "old", s)
+    old.carry, _ = old._call(old.carry)  # learns, so the Adam moments aren't 0
+    old.checkpoint()
+    n_obs, ctx = old.env.obs_size, old.env.context_size
+    cut = slice(n_obs + ctx - 2, n_obs + ctx)  # the new weight slots, before a critic's action
+
+    # make it a checkpoint of the old code: no rows for the new context columns
+    like = old._saved()
+    like["key"] = jax.random.key_data(like["key"])
+    paths = jax.tree_util.tree_flatten_with_path(like)[0]
+    leaves = JaxTrainer._leaves(runs_dir() / "old" / "checkpoint")
+    narrow = []
+    for (path, _), leaf in zip(paths, leaves, strict=True):
+        if first_kernel(jax.tree_util.keystr(path)):
+            leaf = np.delete(leaf, np.arange(cut.start, cut.stop), axis=0)
+        narrow.append(leaf)
+    np.savez(runs_dir() / "old" / "checkpoint" / "state.npz", *narrow)
+    narrow_sac = jax.tree.unflatten(jax.tree.structure(like), narrow)["sac"]
+
+    resumed = JaxTrainer(runs_dir() / "old")
+    st = resumed.carry["sac"]
+    x_old = np.random.default_rng(0).normal(size=(6, n_obs + ctx - 2)).astype(np.float32)
+    x_new = np.insert(x_old, [n_obs + ctx - 2] * 2, 0.0, axis=1)  # the env's new zeros
+    a = np.random.default_rng(1).uniform(-1, 1, (6, 3)).astype(np.float32)
+    assert np.asarray(mlp(st.actor, x_new)) == pytest.approx(
+        np.asarray(mlp(narrow_sac.actor, x_old)), abs=1e-5
+    )
+    xa_old, xa_new = np.hstack([x_old, a]), np.hstack([x_new, a])
+    before_nets = narrow_sac.critics + narrow_sac.targets
+    for new, before in zip(st.critics + st.targets, before_nets, strict=True):
+        assert np.asarray(mlp(new, xa_new)) == pytest.approx(
+            np.asarray(mlp(before, xa_old)), abs=1e-5
+        )
+    for path, leaf in jax.tree_util.tree_flatten_with_path(st)[0]:
+        if jax.tree_util.keystr(path).endswith("[0]['kernel']"):
+            assert not np.asarray(leaf)[cut].any()  # moments too
+    actor_out, log_alpha = np.asarray(mlp(st.actor, x_new)), float(st.log_alpha)
+    resumed.carry, _ = resumed._call(resumed.carry)  # and it trains on (st's arrays are donated)
+
+    # a new run from the old JAX run: its networks, fresh everything else
+    comfort = small_jax_run(init_from="old", seed=1)
+    warm = JaxTrainer(runs_dir() / "comfort", comfort)
+    w = warm.carry["sac"]
+    assert warm.transitions == 0 and int(w.actor_opt[1][0].count) == 0
+    assert np.asarray(mlp(w.actor, x_new)) == pytest.approx(actor_out, abs=1e-6)
+    assert float(w.log_alpha) == pytest.approx(log_alpha)
+
+    # and from a Keras run saved with the old context
+    racer = Player(n_obs, ctx - 2, s.sac.replace(replay_size=10, batch_size=1), seed=3)
+    racer.save_state(runs_dir() / "keras" / "checkpoint")
+    from_keras = JaxTrainer(runs_dir() / "k2", small_jax_run(init_from="keras"))
+    k = from_keras.carry["sac"]
+    want = racer.actor(x_old).numpy()
+    assert np.asarray(mlp(k.actor, x_new)) == pytest.approx(want, abs=1e-5)
+    want = racer.critics[1](xa_old).numpy()
+    assert np.asarray(mlp(k.critics[1], xa_new)) == pytest.approx(want, abs=1e-5)

@@ -355,7 +355,7 @@ class BatchedEnv:
                 st.vx[hit] = st.vy[hit] = st.yaw_rate[hit] = 0.0
                 crash |= hit
         jerk = rewards.jerk_term(applied, self.last_controls)
-        self.last_controls = applied
+        self.last_controls: np.ndarray = applied
         # what an IMU feels: the change of the body velocity plus the turning of the frame
         st = self.state
         self.accel[:, 0] = (st.vx - self._last_v[:, 0]) / self.agent_dt - st.vy * st.yaw_rate
