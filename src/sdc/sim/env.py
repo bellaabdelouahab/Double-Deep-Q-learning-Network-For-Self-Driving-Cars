@@ -365,9 +365,9 @@ class BatchedEnv:
         self.stall_time = np.zeros(n)
         self.steps = np.zeros(n, dtype=np.int64)
         self.scan = np.zeros((n, s.lidar.beams))
-        self.last_controls = np.zeros((n, 3))
-        self.accel = np.zeros((n, 2))  # forward and sideways, m/s², car frame
-        self._last_v = np.zeros((n, 2))
+        self.last_controls: Array = np.zeros((n, 3))
+        self.accel: Array = np.zeros((n, 2))  # forward and sideways, m/s², car frame
+        self._last_v: Array = np.zeros((n, 2))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
         self.car_drift: np.ndarray = np.full(n, s.drift)
         # per car: packed physics, the factors they were drawn with (mass, grip, power,
