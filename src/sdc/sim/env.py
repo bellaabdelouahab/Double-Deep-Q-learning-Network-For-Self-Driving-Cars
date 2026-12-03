@@ -146,7 +146,7 @@ class EnvSettings(Settings):
 class Step:
     obs: np.ndarray  # (cars, obs_size) float32, after any resets
     reward: Array  # (cars,), terms combined with the env's weights
-    terms: Array  # (cars, 5), see rewards.TERMS
+    terms: Array  # (cars, len(rewards.TERMS))
     terminated: np.ndarray
     truncated: np.ndarray
     final_obs: np.ndarray  # the observation each car ended its episode on (rows of done cars)
@@ -282,6 +282,7 @@ class BatchedEnv:
                 st = self.state
                 st.vx[hit] = st.vy[hit] = st.yaw_rate[hit] = 0.0
                 crash |= hit
+        jerk = rewards.jerk_term(applied, self.last_controls)
         self.last_controls = applied
         # what an IMU feels: the change of the body velocity plus the turning of the frame
         st = self.state
@@ -327,6 +328,8 @@ class BatchedEnv:
             self.agent_dt,
             s.drift_reward,
         )
+        terms[:, rewards.JERK] = jerk
+        terms[:, rewards.G_FORCE] = rewards.g_force_term(self.accel, self.agent_dt)
         reward = rewards.combine(terms, self.car_weights)
 
         self._observe(scan_mask=(self.steps % self.scan_every == 0))

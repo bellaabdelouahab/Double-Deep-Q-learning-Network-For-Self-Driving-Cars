@@ -92,7 +92,7 @@ def test_drift_term_needs_drift_speed_and_progress():
 
 
 def test_combine_scales_by_total_weight():
-    terms = np.array([[0.4, 0.5, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0, 0.0]])
+    terms = np.array([[0.4, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     w = RewardWeights(progress=1, speed=0, time=0.5, crash=8.5).vector()
     assert rewards.combine(terms, w) == pytest.approx([(0.4 - 0.5) / 10, (-0.5 - 8.5) / 10])
 
@@ -124,10 +124,10 @@ def test_observation_and_context_shapes(car, ring):
     env = make(car, ring)
     obs = env.reset()
     assert obs.shape == (4, 32 + 8) and obs.dtype == np.float32
-    assert env.context.shape == (4, 11)
+    assert env.context.shape == (4, 13)
     hw = make(car, ring, observation="hardware")
     assert hw.reset().shape == (4, 32 + 7)  # with the accelerometer, without sideways speed
-    assert hw.context.shape == (4, 10)  # no grip
+    assert hw.context.shape == (4, 12)  # no grip
 
 
 def test_start_on_the_centre_line_facing_along_it(car, ring):
@@ -290,7 +290,8 @@ def test_set_rewards_changes_reward_and_context():
     before = env.context.copy()
     env.set_rewards(RewardWeights(progress=1, speed=0.5, time=0.05, crash=10, drift=0))
     assert not np.allclose(env.context, before)
-    assert np.allclose(env.context[:, -5:], env.weights / np.abs(env.weights).sum())
+    k = len(rewards.TERMS)
+    assert np.allclose(env.context[:, -k:], env.weights / np.abs(env.weights).sum())
     out = env.step(np.zeros((2, 3)))
     assert np.allclose(out.reward, rewards.combine(out.terms, env.weights))
 

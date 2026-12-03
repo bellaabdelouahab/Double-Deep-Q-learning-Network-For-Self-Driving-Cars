@@ -18,7 +18,7 @@ from sdc.sim.car import Car
 from sdc.sim.collision import outline_samples
 from sdc.sim.env import OBS_LIMIT, BatchedEnv, End, EnvSettings
 from sdc.sim.lidar import beam_angles
-from sdc.sim.physics import drift_params, grip_params
+from sdc.sim.physics import GRAVITY, drift_params, grip_params
 from sdc.sim.track import Track
 
 from . import collision, lidar
@@ -28,7 +28,7 @@ from .track import pose_at, project, stack_tracks, wrap
 
 class Step(NamedTuple):
     obs: jax.Array  # after resets
-    terms: jax.Array  # (cars, 5)
+    terms: jax.Array  # (cars, len(rewards.TERMS))
     terminated: jax.Array
     truncated: jax.Array
     final_obs: jax.Array  # what each car saw as its episode ended
@@ -167,8 +167,14 @@ class JaxEnv:
             )
             return c, crash | hit
 
+        before = c
         c, crash = jax.lax.fori_loop(0, s.substeps, substep, (c, jnp.zeros(self.n, bool)))
         c = c._replace(controls=u)
+        # comfort, as rewards.jerk_term and g_force_term: the IMU's body acceleration
+        jerk = jnp.abs(u[:, 0] - before.controls[:, 0]) + jnp.abs(u[:, 1] - before.controls[:, 1])
+        ax = (c.vx - before.vx) / self.agent_dt - c.vy * c.yaw_rate
+        ay = (c.vy - before.vy) / self.agent_dt + c.vx * c.yaw_rate
+        g = jnp.minimum(jnp.hypot(ax, ay) / GRAVITY, rewards.G_LIMIT) * self.agent_dt
 
         seg, arc, lat = project(tr, c.track, c.x, c.y, c.segment)
         length = tr.length[c.track]
@@ -199,7 +205,8 @@ class JaxEnv:
         drift = d.cap * controlled * jnp.maximum(c.vx, 0.0) * self.agent_dt
         drift = jnp.where((progress > 0) & (c.vx > s.blend_speed) & s.drift, drift, 0.0)
         terms = jnp.stack(
-            [progress, c.vx / p.max_speed, jnp.ones(self.n), crash | spin | stall, drift], axis=1
+            [progress, c.vx / p.max_speed, jnp.ones(self.n), crash | spin | stall, drift, jerk, g],
+            axis=1,
         )
         k1, k2, k3, k4 = jax.random.split(key, 4)
         done = terminated | truncated

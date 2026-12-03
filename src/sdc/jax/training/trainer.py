@@ -25,6 +25,7 @@ from sdc.agents import sac as keras_sac
 from sdc.jax.agents.sac import SAC, Batch, keras_weights
 from sdc.jax.sim import JaxEnv
 from sdc.settings import SettingsError
+from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.env import End
 from sdc.sim.track import Track
@@ -44,7 +45,7 @@ class Replay:
             "obs": jnp.zeros((capacity, obs), jnp.float32),
             "next_obs": jnp.zeros((capacity, obs), jnp.float32),
             "action": jnp.zeros((capacity, 3), jnp.float32),
-            "terms": jnp.zeros((capacity, 5), jnp.float32),
+            "terms": jnp.zeros((capacity, len(rewards.TERMS)), jnp.float32),
             "terminated": jnp.zeros(capacity, jnp.float32),
         }
 
@@ -168,7 +169,7 @@ class JaxTrainer:
             i = jax.random.randint(k1, (s.sac.batch_size,), 0, carry["size"])
             r = carry["replay"]
             terms = r["terms"][i]
-            reward = (terms * weights * jnp.asarray([1, 1, -1, -1, 1.0])).sum(-1)
+            reward = (terms * weights * jnp.asarray(rewards.SIGNS, jnp.float32)).sum(-1)
             reward = reward / jnp.abs(weights).sum() * s.sac.reward_scale
             ctx = jnp.broadcast_to(context[0], (s.sac.batch_size, context.shape[1]))
             batch = Batch(

@@ -21,19 +21,19 @@ def batch(n, obs=2, context=5, seed=0):
         obs=rng.normal(size=(n, obs)).astype(np.float32),
         context=rng.normal(size=(n, context)).astype(np.float32),
         action=rng.integers(3, size=n),
-        terms=rng.normal(size=(n, 5)).astype(np.float32),
+        terms=rng.normal(size=(n, len(rewards.TERMS))).astype(np.float32),
         next_obs=rng.normal(size=(n, obs)).astype(np.float32),
         terminated=rng.random(n) < 0.1,
     )
 
 
 def test_relabel_swaps_the_weights_in_the_context():
-    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1]])
-    context = np.zeros((1, 8), np.float32)
-    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0]])
+    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1, 0.3, 0.05]])
+    context = np.zeros((1, 10), np.float32)
+    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     reward, new = relabel(context, terms, w)
     assert reward == pytest.approx([(1.0 - 1.0) / 4])
-    assert new[0, -5:] == pytest.approx([0.5, 0, 0.25, 0.25, 0])
+    assert new[0, -7:] == pytest.approx([0.5, 0, 0.25, 0.25, 0, 0, 0])
     assert (context == 0).all()  # the stored context isn't touched
     assert reward == pytest.approx(rewards.combine(terms, w))
 
@@ -64,7 +64,7 @@ def chain_world(agent, episodes, length=3, rng=None):
             a = int(rng.integers(2))  # explore uniformly, learning is off-policy
             nxt = min(max(pos + (1 if a == 1 else -1), 0), length - 1)
             done = nxt == length - 1
-            terms = np.array([[float(done), 0, 0, 0, 0]], np.float32)
+            terms = np.array([[float(done), 0, 0, 0, 0, 0, 0]], np.float32)
             agent.add(
                 Transitions(
                     obs,
@@ -112,7 +112,7 @@ def test_n_step_sums_terms_and_stops_at_episode_ends():
     steps = []
     for k in range(3):
         b = batch(3, seed=k)
-        b.terms = np.full((3, 5), float(k + 1), np.float32)
+        b.terms = np.full((3, len(rewards.TERMS)), float(k + 1), np.float32)
         b.next_obs = np.full((3, 2), float(k + 1), np.float32)
         b.terminated = np.array([k == 1, False, False])  # car 0 crashes on the 2nd step
         b.truncated = np.array([False, k == 0, False])  # car 1 runs out of time on the 1st
@@ -277,7 +277,7 @@ def test_replay_saves_oldest_first_after_wrapping(tmp_path):
                 np.full((1, 1), k),
                 np.zeros((1, 1)),
                 np.array([k]),
-                np.zeros((1, 5)),
+                np.zeros((1, len(rewards.TERMS))),
                 np.zeros((1, 1)),
                 np.zeros(1),
             ),

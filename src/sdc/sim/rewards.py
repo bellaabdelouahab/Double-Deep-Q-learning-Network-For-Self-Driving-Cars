@@ -12,9 +12,13 @@ import numpy as np
 
 from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
+from sdc.sim.physics import GRAVITY
 
-TERMS = ("progress", "speed", "time", "crash", "drift")
-PROGRESS, SPEED, TIME, CRASH, DRIFT = range(len(TERMS))
+# New terms go at the end with weight 0 by default: the context then starts with exactly what
+# an older model was trained on, so `context_for` can hand it just those columns
+TERMS = ("progress", "speed", "time", "crash", "drift", "jerk", "g_force")
+PROGRESS, SPEED, TIME, CRASH, DRIFT, JERK, G_FORCE = range(len(TERMS))
+G_LIMIT = 2.0  # g; a crash stops the car in one step, which would read as a huge spike
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,9 @@ class RewardWeights(Settings):
     time: float = 0.05  # = crash x (1 - gamma) for the default gamma, see check_discount
     crash: float = 10.0
     drift: float = 0.0
+    # comfort: how hard the controls change, and the g-forces the passengers feel
+    jerk: float = 0.0
+    g_force: float = 0.0
 
     def validate(self) -> None:
         if min(self.vector()) < 0:
@@ -35,7 +42,9 @@ class RewardWeights(Settings):
 
     def vector(self) -> Array:
         """Weights with the sign each term enters the reward with."""
-        return np.array([self.progress, self.speed, self.time, self.crash, self.drift])
+        return np.array(
+            [self.progress, self.speed, self.time, self.crash, self.drift, self.jerk, self.g_force]
+        )
 
     def check_discount(self, gamma: float) -> None:
         """Stopping must never be cheaper than crashing.
@@ -53,11 +62,11 @@ class RewardWeights(Settings):
             )
 
 
-SIGNS = np.array([1.0, 1.0, -1.0, -1.0, 1.0])
+SIGNS = np.array([1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0])
 
 
 def combine(terms: Array, weights: Array) -> Array:
-    """Reward from terms (..., 5) and weights (..., 5), scaled by the total weight."""
+    """Reward from terms (..., T) and weights (..., T), scaled by the total weight."""
     w = np.asarray(weights, dtype=np.float64)
     return (terms * w * SIGNS).sum(axis=-1) / np.abs(w).sum(axis=-1)
 
@@ -97,3 +106,13 @@ def drift_term(
     controlled = np.clip((np.abs(rear_slip) - lo) / (hi - lo), 0, 1)
     term = s.cap * controlled * np.maximum(vx, 0) * dt
     return np.where((progress > 0) & (vx > blend_speed) & drift_on, term, 0.0)
+
+
+def jerk_term(controls: Array, last: Array) -> Array:
+    """How much steering and throttle moved since the last step: 0 to 4 (each spans -1..1)."""
+    return np.abs(controls[:, 0] - last[:, 0]) + np.abs(controls[:, 1] - last[:, 1])
+
+
+def g_force_term(accel: Array, dt: float) -> Array:
+    """g-seconds felt this step, from the body acceleration (cars, 2) in m/s²."""
+    return np.minimum(np.hypot(accel[:, 0], accel[:, 1]) / GRAVITY, G_LIMIT) * dt

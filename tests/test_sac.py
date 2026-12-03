@@ -5,6 +5,7 @@ from sdc.agents.base import Transitions
 from sdc.agents.policy import load_player
 from sdc.agents.sac import SAC, SACSettings, from_env, to_env
 from sdc.settings import SettingsError
+from sdc.sim import rewards
 from sdc.sim.env import DISCRETE_ACTIONS, EnvSettings
 from sdc.training.trainer import Trainer, TrainSettings
 
@@ -50,7 +51,7 @@ def test_learns_the_best_steering_of_a_bandit():
         obs = rng.normal(size=(64, 2)).astype(np.float32)
         ctx = np.repeat(context, 64, axis=0)
         action = agent.act(obs, ctx)
-        terms = np.zeros((64, 5), np.float32)
+        terms = np.zeros((64, len(rewards.TERMS)), np.float32)
         terms[:, 0] = 1 - np.abs(action[:, 0] - 0.5)
         agent.add(Transitions(obs, ctx, action, terms, obs, np.ones(64, bool)))
         if agent.ready():
@@ -66,7 +67,8 @@ def test_state_round_trips(tmp_path):
     obs = np.ones((70, 2), np.float32)
     ctx = np.repeat(WEIGHTS[None], 70, axis=0).astype(np.float32)
     action = agent.act(obs, ctx)
-    agent.add(Transitions(obs, ctx, action, np.ones((70, 5)), obs, np.zeros(70, bool)))
+    terms = np.ones((70, len(rewards.TERMS)))
+    agent.add(Transitions(obs, ctx, action, terms, obs, np.zeros(70, bool)))
     agent.update(fixed, steps=2)
     agent.save_state(tmp_path / "state")
     agent.save_policy(tmp_path / "actor.keras")
@@ -90,9 +92,9 @@ def test_demos_become_controls():
     agent.add_demos(
         Transitions(
             np.zeros((n, 2)),
-            np.zeros((n, 5)),
+            np.zeros((n, len(rewards.TERMS))),
             np.arange(n),
-            np.zeros((n, 5)),
+            np.zeros((n, len(rewards.TERMS))),
             np.zeros((n, 2)),
             np.zeros(n, bool),
         )
