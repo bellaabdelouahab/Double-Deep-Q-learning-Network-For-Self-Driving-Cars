@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "drifter",
+  "image": "../red/car.png",
+  "image_forward": "up",
+  "length": 0.9,
+  "width": 0.5,
+  "max_steer_deg": 45.0,
+  "brake_front": 0.3,
+  "tyre": {"schema": 1, "mu": 0.55}
+}

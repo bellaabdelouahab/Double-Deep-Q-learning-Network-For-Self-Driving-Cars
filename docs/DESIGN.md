@@ -197,6 +197,8 @@ The centre line is the source of truth. The grid and distance field are derived 
 }
 ```
 
+Two cars are built in: `red`, a grip car on rubber tyres, and `drifter`, set up like an RC drift chassis: hard plastic tyres (mu 0.55), 45° of steering lock for counter-steer, rear drive and a rear-biased brake (`brake_front` 0.3). It holds a steady 10-25° slide on partial throttle where `red` grips, and spins if floored. Set `"car": "drifter"` in a run's settings.
+
 **Scaling rules** when only the size changes (each can be overridden):
 - wheelbase and `cg_to_front` scale with length
 - mass scales with length × width × a fixed height (constant density)
@@ -233,6 +235,7 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 - **Handbrake, proportional:** it pulls the rear wheels back with up to `handbrake` × the rear tyres' static grip. A light pull brakes the rear and, through the friction circle, already eases its sideways grip; once the pull beats the rear grip, the wheels lock: a locked wheel spends all its grip on friction against the way it slides, so the rear swings out.
 - **Drive:** the motor follows the throttle with a first-order lag (`motor_lag`, 60 ms), on top of the servo's steering rate. Rolling drag plus air drag (`drag` × speed²). The motor curve is calibrated so that full throttle really reaches `max_speed` against both drags (before this, every car topped out near 4.8 m/s of its rated 8).
 - **Drivetrain:** `drive_front` splits the motor force between the axles (0 rear drive, 1 front drive, between for 4WD); braking stays on both. On low grip, power at the rear swings the tail out and power at the front pushes the nose wide, as on a real car.
+- **Brake bias:** by default the brakes split by axle load, which is ideal. `brake_front` fixes the split as real brake lines do (an RC car's motor brake acts on the driven axle only): biased to the rear, hard braking into a corner overloads the rear tyres and swings the car round, the entry a drifter uses; biased to the front, it pushes wide.
 - **Surface:** optional low-grip patches (`surface`, dust or a wet spot) scale μ where they lie, fading out at their edge. They are drawn in the viewer but not observed, as a driver doesn't see them either.
 - **Low speed:** below a blend speed the model blends into the kinematic model, as F1TENTH's simulator does. The blend speed is chosen from the time step so the dynamic model stays stable above it (starting value 1.5 m/s at 200 Hz). A test sweeps speeds and steering to prove there is no blow-up.
 

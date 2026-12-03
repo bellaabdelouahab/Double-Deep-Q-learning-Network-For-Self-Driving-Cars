@@ -278,7 +278,7 @@ def _drift(
             p[i, 18],
             p[i, 19],
         )
-        width, sensitivity, drive_front = p[i, 20], p[i, 21], p[i, 22]
+        width, sensitivity, drive_front, bias = p[i, 20], p[i, 21], p[i, 22], p[i, 23]
         target = min(max(steer_in[i], -1.0), 1.0) * max_steer
         step = max_steer_rate * dt
         steer[i] += min(max(target - steer[i], -step), step)
@@ -324,7 +324,9 @@ def _drift(
             if force >= 0:
                 fx_f, fx_r = force * drive_front, force * (1 - drive_front)
             else:
-                fx_f, fx_r = force * load_f / (load_f + load_r), force * load_r / (load_f + load_r)
+                # brakes split by load (ideal) or with the fixed bias of real brake lines
+                front = load_f / (load_f + load_r) if bias < 0 else bias
+                fx_f, fx_r = force * front, force * (1 - front)
             # sideways, the outer tyre of each axle takes load from the inner one
             side = mass * u * r * cg_height / (0.85 * width)
             static_f = mass * GRAVITY * lr / wheelbase
@@ -402,6 +404,7 @@ def drift_params(p: CarParams, blend_speed: float) -> np.ndarray:
             p.width,
             p.load_sensitivity,
             p.drive_front,
+            -1.0 if p.brake_front is None else p.brake_front,
         ]
     )
 
