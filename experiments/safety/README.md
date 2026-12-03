@@ -17,3 +17,10 @@ is the last resort under it, not a replacement.
 
 `sac_obstacles.json`: `sac_drift_v2` with obstacles in training (0.5 per 10 m, a new layout
 every 10 s, kept 4 m from every car), evaluated on 120 s drives with new layouts.
+
+Steering to the more open side while braking (tried on `safety/avoid`, not merged) made it
+worse: in corners the rule fires on the outer wall and steers into it, so even clean drives
+crashed. The hand-written rule stays a plain brake.
+
+`sac_obstacles` (run folder `sac_obstacles2`) uses SAC schema 2, where a neutral actor output
+leaves the handbrake off.
