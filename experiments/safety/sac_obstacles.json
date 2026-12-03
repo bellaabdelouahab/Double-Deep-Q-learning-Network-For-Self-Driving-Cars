@@ -90,7 +90,7 @@
   },
   "algorithm": "sac",
   "sac": {
-    "schema": 1
+    "schema": 2
   },
   "eval_seconds": 120.0
 }
