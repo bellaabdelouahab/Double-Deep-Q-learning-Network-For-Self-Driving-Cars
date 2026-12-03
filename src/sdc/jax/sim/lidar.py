@@ -13,7 +13,6 @@ from .track import Tracks, sdf_at
 
 def scan(
     tr: Tracks,
-    res: float,
     ls: LidarSettings,
     mount: tuple[float, float],
     angles: jax.Array,
@@ -30,7 +29,7 @@ def scan(
 
     def march(carry: tuple[int, jax.Array, jax.Array]) -> tuple[int, jax.Array, jax.Array]:
         i, dist, active = carry
-        d = sdf_at(tr, res, t, ox[:, None] + dx * dist, oy[:, None] + dy * dist)
+        d = sdf_at(tr, t, ox[:, None] + dx * dist, oy[:, None] + dy * dist)
         active = active & (d > HIT_TOLERANCE)
         dist = jnp.where(active, dist + d, dist)
         over = active & (dist >= ls.max_range)

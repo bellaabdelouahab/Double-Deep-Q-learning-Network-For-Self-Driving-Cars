@@ -52,15 +52,33 @@ DISCRETE_ACTIONS = np.array(
 ContextSampler = Callable[[np.random.Generator, int], tuple[Array, Array]]
 
 
-def onset_steps(s: EnvSettings) -> tuple[int, int]:
-    """First and last agent step a disturbance can set in at; never the episode's first."""
-    lo, hi = s.disturbances.start
+def onset_steps(s: EnvSettings, d: DisturbanceSettings | None = None) -> tuple[int, int]:
+    """First and last agent step a disturbance can set in at; never the episode's first.
+    `d`: the disturbances in force, if not the settings' (a scenario's overrides)."""
+    lo, hi = (d or s.disturbances).start
     return max(1, round(lo * s.max_steps)), max(1, round(hi * s.max_steps))
 
 
 def motion_inputs(s: EnvSettings) -> int:
     """How many motion readings follow the LiDAR in the observation."""
     return 3 if s.observation == "sim" else 4
+
+
+def start_poses(
+    track: Track, s: Array, direction: Array, heading: Array, lateral: Array, car_width: float
+) -> tuple[Array, Array, Array]:
+    """Car poses (x, y, yaw) at arc lengths `s` facing `direction` along the track, turned by
+    `heading` and moved `lateral` half-widths to the left of that direction; kept off the
+    walls by half the car's width."""
+    i = np.clip(np.searchsorted(track._s, np.mod(s, track.length), side="right") - 1, 0,
+                len(track.centerline) - 1)  # fmt: skip
+    poses = [track.pose_at(float(a), int(d)) for a, d in zip(s, direction, strict=True)]
+    x, y, yaw = (np.array([getattr(q, k) for q in poses]) for k in ("x", "y", "yaw"))
+    room = np.maximum(track.width[i] / 2 - car_width / 2 - 0.05, 0.0)
+    off = np.clip(lateral * track.width[i] / 2, -room, room)
+    x, y = x - np.sin(yaw) * off, y + np.cos(yaw) * off
+    yaw = np.mod(yaw + heading + math.pi, 2 * math.pi) - math.pi
+    return x, y, yaw
 
 
 class End(IntEnum):
@@ -260,6 +278,7 @@ class BatchedEnv:
         self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 7)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
         self.patches = patches(self.track, s.surface)
+        self._overridden: tuple[object, object, DisturbanceSettings] | None = None
         self._allocate()
 
     # --- public ---
@@ -282,6 +301,25 @@ class BatchedEnv:
             if self.settings.observation == "sim":
                 car[:, 3] = p.mu * self.car_factors[:, 1] - 1
         return np.hstack([car, drift, w]).astype(np.float32)
+
+    @property
+    def disturbances(self) -> DisturbanceSettings:
+        """The faults in force: the settings', with the track's scenario's overrides."""
+        d, sc = self.settings.disturbances, self.track.scenario
+        if sc is None or not sc.disturbances:
+            return d
+        o = self._overridden
+        if o is None or o[0] is not d or o[1] is not sc:
+            o = self._overridden = (d, sc, d.replace(**sc.disturbances))
+        return o[2]
+
+    @property
+    def stall_seconds(self) -> float:
+        """How long a car may go without progress: the scenario's, else the settings'."""
+        sc = self.track.scenario
+        if sc is not None and sc.stall_seconds is not None:
+            return sc.stall_seconds
+        return self.settings.stall_seconds
 
     @property
     def context_size(self) -> int:
@@ -322,7 +360,7 @@ class BatchedEnv:
         applied = self._delayed(self._actions, self.action_delays)
         controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
         controls.handbrake[:] = applied[:, 2]  # proportional: a hard pull locks the rear
-        if s.disturbances.active:  # what reaches the wheels; the policy sees what it chose
+        if self.disturbances.active:  # what reaches the wheels; the policy sees what it chose
             self._disturb(controls)
 
         walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng)
@@ -371,7 +409,7 @@ class BatchedEnv:
 
         body_slip = np.abs(np.arctan2(self.state.vy, np.abs(self.state.vx) + 1e-9))
         spin = (body_slip > math.radians(s.drift_reward.spin_deg)) & (self.state.vx > s.blend_speed)
-        stall = self.stall_time >= s.stall_seconds
+        stall = self.stall_time >= self.stall_seconds
         finished = np.zeros(n, dtype=bool)
         if not self.track.closed:
             remaining = np.where(self.direction > 0, self.track.length - self.s, self.s)
@@ -468,6 +506,35 @@ class BatchedEnv:
 
     def _reset_cars(self, mask: np.ndarray) -> None:
         s, track, k = self.settings, self.track, int(mask.sum())
+        if track.scenario is not None and track.closed:
+            self._scenario_start(mask, k)
+        else:
+            self._random_start(mask, k)
+        self.segment[mask] = -1
+        if self.sampler is not None:
+            self.car_weights[mask], self.car_drift[mask] = self.sampler(self.rng, k)
+        if s.randomise.active:
+            self._randomise(mask, k)
+        if self.disturbances.active:
+            self._draw_disturbances(mask, k)
+        seg, arc, lat = track.project_many(
+            self.state.x[mask], self.state.y[mask], self.segment[mask]
+        )
+        self.segment[mask], self.s[mask], self.lateral[mask] = seg, arc, lat
+        self.travelled[mask] = self.best[mask] = self.stall_time[mask] = 0.0
+        self.steps[mask] = 0
+        self.last_controls[mask] = 0.0
+        self.accel[mask] = 0.0
+        # a scenario may start a car moving: that isn't an acceleration the IMU feels
+        self._last_v[mask] = np.column_stack([self.state.vx[mask], self.state.vy[mask]])
+        for a in self._actions:
+            a[mask] = 0.0
+        fresh = self._observe(scan_mask=mask, rows=mask)
+        for o in self._obs:
+            o[mask] = fresh[mask]
+
+    def _random_start(self, mask: np.ndarray, k: int) -> None:
+        s, track = self.settings, self.track
         if track.closed:
             start = (
                 self.rng.uniform(0, track.length, k)
@@ -493,26 +560,30 @@ class BatchedEnv:
             np.array([q.yaw for q in poses]),
         )
         self.direction[mask] = direction
-        self.segment[mask] = -1
-        if self.sampler is not None:
-            self.car_weights[mask], self.car_drift[mask] = self.sampler(self.rng, k)
-        if s.randomise.active:
-            self._randomise(mask, k)
-        if s.disturbances.active:
-            self._draw_disturbances(mask, k)
-        seg, arc, lat = track.project_many(
-            self.state.x[mask], self.state.y[mask], self.segment[mask]
+
+    def _scenario_start(self, mask: np.ndarray, k: int) -> None:
+        """Place the masked cars as the track's scenario says (`scenarios.Start`)."""
+        track, rng = self.track, self.rng
+        assert track.scenario is not None
+        st = track.scenario.start
+
+        def draw(lo_hi: tuple[float, float]) -> Array:
+            return rng.uniform(lo_hi[0], lo_hi[1], k)
+
+        start = draw(st.s) * track.length
+        direction = np.asarray(
+            np.full(k, float(st.direction))
+            if st.direction
+            else rng.choice([-1.0, 1.0], k).astype(np.float64)
         )
-        self.segment[mask], self.s[mask], self.lateral[mask] = seg, arc, lat
-        self.travelled[mask] = self.best[mask] = self.stall_time[mask] = 0.0
-        self.steps[mask] = 0
-        self.last_controls[mask] = 0.0
-        self.accel[mask] = self._last_v[mask] = 0.0
-        for a in self._actions:
-            a[mask] = 0.0
-        fresh = self._observe(scan_mask=mask, rows=mask)
-        for o in self._obs:
-            o[mask] = fresh[mask]
+        heading, lateral, speed, yaw_rate = (
+            draw(r) for r in (st.heading, st.lateral, st.speed, st.yaw_rate)
+        )
+        x, y, yaw = start_poses(track, start, direction, heading, lateral, self.params.width)
+        self.state.reset(mask, x, y, yaw)
+        self.state.vx[mask] = self.state.wheel[mask] = speed
+        self.state.yaw_rate[mask] = yaw_rate
+        self.direction[mask] = direction
 
     def _update_progress(self) -> Array:
         seg, arc, lat = self.track.project_many(self.state.x, self.state.y, self.segment)
@@ -563,7 +634,7 @@ class BatchedEnv:
                 (self.lateral * self.direction / half_width)[:, None],
             ]
         obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
-        if s.disturbances.active:  # sensor dropout
+        if self.disturbances.active:  # sensor dropout
             dark = self.hidden & (self.steps >= self.disturb_at[:, HIDDEN])[:, None]
             obs[dark] = 0.0
         if rows is None:
@@ -607,8 +678,8 @@ class BatchedEnv:
 
     def _draw_disturbances(self, mask: np.ndarray, k: int) -> None:
         """Which disturbances the masked cars' new episodes get, when, and how bad."""
-        s, d, rng = self.settings, self.settings.disturbances, self.rng
-        lo, hi = onset_steps(s)
+        s, d, rng = self.settings, self.disturbances, self.rng
+        lo, hi = onset_steps(s, d)
         at = rng.integers(lo, hi + 1, (k, 4))
         happens = rng.random((k, 4)) < [d.pull, d.brake_failure, d.sensitivity, d.hidden]
         self.disturb_at[mask] = np.where(happens, at, NEVER)

@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 from numba import njit
@@ -22,6 +22,9 @@ from skimage import draw
 from sdc import geometry as geo
 from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
+
+if TYPE_CHECKING:
+    from sdc.sim.scenarios import Scenario
 
 MIN_WIDTH = 0.2
 OVERLAP_MARGIN = 0.1  # minimum gap between walls of different parts of the track, metres
@@ -150,6 +153,9 @@ class Track:
     headings: Array = field(init=False)  # direction of each centre line segment
     length: float = field(init=False)
     _s: Array = field(init=False, repr=False)
+    # a library scenario driven on this track (sim/scenarios): where cars start, its patches,
+    # faults and stall time. None: the env's settings alone
+    scenario: Scenario | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.centerline = geo.as_points(self.spec.centerline)

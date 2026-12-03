@@ -118,9 +118,20 @@ class TrackPool:
         ] + list(extra)
         if not self.tracks:
             raise ValueError("track pool is empty")
+        self.weights: np.ndarray | None = None  # chance of each track; None: all alike
 
     def __len__(self) -> int:
         return len(self.tracks)
 
     def sample(self, rng: np.random.Generator) -> Track:
+        if self.weights is not None:
+            return self.tracks[int(rng.choice(len(self.tracks), p=self.weights))]
         return self.tracks[int(rng.integers(len(self.tracks)))]
+
+
+def mix_weights(own: int, extra: int, share: float) -> np.ndarray:
+    """Chances for `own` tracks followed by `extra` ones drawn `share` of the time; a group
+    that is empty leaves everything to the other."""
+    if extra == 0 or own == 0:
+        return np.full(own + extra, 1.0 / (own + extra))
+    return np.concatenate([np.full(own, (1 - share) / own), np.full(extra, share / extra)])

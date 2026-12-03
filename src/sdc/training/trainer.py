@@ -36,10 +36,12 @@ from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.safety import SafetySettings, guard
 from sdc.sim.track import Track
-from sdc.sim.track_gen import TrackGenSettings, TrackPool
+from sdc.sim.track_gen import TrackGenSettings, TrackPool, mix_weights
+from sdc.training import scenarios
 from sdc.training.context import Curriculum, GeneralistSettings
 from sdc.training.demos import load_demos
 from sdc.training.library import EvalRecorder
+from sdc.training.scenarios import ScenarioSettings
 
 log = logging.getLogger(__name__)
 
@@ -130,13 +132,17 @@ class TrainSettings(Settings):
     # replay) a new run starts from: its checkpoint, or just best.keras's actor without one.
     # Older, narrower networks get zero weights for the context columns added since
     init_from: str | None = None
+    # a scenario library mixed into the training tracks, and evaluated on (scenarios.csv)
+    scenarios: ScenarioSettings = field(default_factory=ScenarioSettings)
 
     def validate(self) -> None:
         if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
             raise SettingsError("transitions, eval_tracks and eval_cars must be positive")
         if self.eval_seconds is not None and self.eval_seconds <= 0:
             raise SettingsError("eval_seconds must be positive")
-        if self.train_tracks < 0 or self.train_tracks + len(self.track_files) < 1:
+        if self.train_tracks < 0 or (
+            self.train_tracks + len(self.track_files) < 1 and not self.scenarios.enabled
+        ):
             raise SettingsError("need at least one training track")
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
             raise SettingsError("intervals must be positive")
@@ -168,6 +174,17 @@ class EvalResult:
 
     def as_row(self) -> dict[str, float]:
         return {k: round(v, 4) for k, v in self.__dict__.items()}
+
+
+def training_pool(s: TrainSettings, drawn: list[Track]) -> tuple[TrackPool, list[Track]]:
+    """The tracks a run trains on (generated, drawn, then library scenarios drawn
+    `scenarios.share` of the time) and the held-out scenarios it is evaluated on."""
+    train, held = scenarios.load(s.scenarios, s.seed)
+    pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn + train)
+    if train:
+        pool.weights = mix_weights(len(pool) - len(train), len(train), s.scenarios.share)
+        log.info("training on %d scenarios, %d held out", len(train), len(held))
+    return pool, held
 
 
 def init_run(name: str) -> Path:
@@ -273,7 +290,7 @@ class Trainer:
 
         self.car = Car.builtin(s.car)
         drawn = [Track.load(str(track_file(name))) for name in s.track_files]
-        self.pool = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn)
+        self.pool, self.held_out = training_pool(s, drawn)
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         self.env = BatchedEnv(self.car, self.pool, s.env, seed=s.seed)
         self.agent = make_agent(s, self.env.obs_size, self.env.context_size)
@@ -448,6 +465,10 @@ class Trainer:
         row = {"transitions": self.transitions, **result.as_row()}
         self._write("eval.csv", row)
         log.info("eval at %d: %s", self.transitions, result.as_row())
+        if self.held_out:
+            self._write_scenarios(
+                scenarios.evaluate(self.agent, self.car, self.held_out, env, s.eval_cars, s.seed)
+            )
         if result.laps > self.best:
             self.best = result.laps
             self.agent.save_policy(self.folder / "best.keras")
@@ -497,6 +518,10 @@ class Trainer:
         if self.curriculum is not None:
             self.curriculum.stage = state.get("stage", self.curriculum.stage)
         log.info("resumed %s at %d transitions", self.folder, self.transitions)
+
+    def _write_scenarios(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            self._write("scenarios.csv", {"transitions": self.transitions, **row})
 
     def _write(self, name: str, row: dict[str, Any]) -> None:
         path = self.folder / name

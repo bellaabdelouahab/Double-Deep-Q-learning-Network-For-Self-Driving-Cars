@@ -36,9 +36,10 @@ from sdc.sim.car import Car
 from sdc.sim.env import End
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
+from sdc.training import scenarios
 from sdc.training.context import Curriculum
 from sdc.training.library import EvalRecorder
-from sdc.training.trainer import TrainSettings, evaluate, init_run, track_file
+from sdc.training.trainer import TrainSettings, evaluate, init_run, track_file, training_pool
 
 log = logging.getLogger(__name__)
 
@@ -95,9 +96,10 @@ class JaxTrainer:
         jx = s.jax
         self.car = Car.builtin(s.car)
         drawn = [Track.load(str(track_file(name))) for name in s.track_files]
-        tracks = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn).tracks
+        pool, self.held_out = training_pool(s, drawn)
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
-        self.env = env = JaxEnv(self.car, tracks, s.env, jx.cars)
+        weights = None if pool.weights is None else list(pool.weights)
+        self.env = env = JaxEnv(self.car, pool.tracks, s.env, jx.cars, weights)
         decay = round(max(s.transitions - s.sac.learning_starts, 0) * s.sac.replay_ratio)
         self.sac = SAC(env.obs_size + env.context_size, s.sac, jx.final_learning_rate, decay)
         # plays the exported actor in evaluations, and saves it as best.keras; on the CPU,
@@ -322,6 +324,12 @@ class JaxTrainer:
         row = {"transitions": self.transitions, **result.as_row()}
         self._write("eval.csv", row)
         log.info("eval at %d: %s", self.transitions, result.as_row())
+        if self.held_out:
+            rows = scenarios.evaluate(
+                self.player, self.car, self.held_out, env, s.eval_cars, s.seed
+            )
+            for r in rows:
+                self._write("scenarios.csv", {"transitions": self.transitions, **r})
         if result.laps > self.best:
             self.best = result.laps
             self.player.save_policy(self.folder / "best.keras")

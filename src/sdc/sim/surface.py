@@ -33,7 +33,8 @@ class SurfaceSettings(Settings):
 
 
 def patches(track: Track, s: SurfaceSettings) -> Array:
-    """(k, 4) rows of x, y, radius, grip. The same track always gets the same patches."""
+    """(k, 4) rows of x, y, radius, grip. The same track always gets the same patches: those
+    of its scenario, if it has one, and then the ones drawn for these settings."""
     k = round(s.patches_per_10m * track.length / 10)
     rng = np.random.default_rng(zlib.crc32(track.spec.id.encode()))
     rows = []
@@ -43,7 +44,9 @@ def patches(track: Track, s: SurfaceSettings) -> Array:
         x = pose.x - math.sin(pose.yaw) * side
         y = pose.y + math.cos(pose.yaw) * side
         rows.append((x, y, rng.uniform(*s.radius), rng.uniform(*s.grip)))
-    return np.array(rows).reshape(-1, 4)
+    if track.scenario is not None and track.scenario.patches:
+        rows = [*track.scenario.patches, *rows]
+    return np.array(rows, dtype=np.float64).reshape(-1, 4)
 
 
 def grip_at(found: Array, x: Array, y: Array) -> Array:

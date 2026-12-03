@@ -1,6 +1,7 @@
 """The JAX simulator against the NumPy reference, and a JAX run from start to best.keras."""
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -347,3 +348,113 @@ def test_old_checkpoints_resume_and_seed_new_runs(tmp_path, monkeypatch) -> None
     assert np.asarray(mlp(k.actor, x_new)) == pytest.approx(want, abs=1e-5)
     want = racer.critics[1](xa_old).numpy()
     assert np.asarray(mlp(k.critics[1], xa_new)) == pytest.approx(want, abs=1e-5)
+
+
+def scenario_track(**changes):
+    from dataclasses import replace
+
+    from sdc.sim.scenarios import FAMILIES, catalog, library  # noqa: F401
+
+    sc = FAMILIES["gravel_hairpin"].build(np.random.default_rng(4))
+    return library.track(replace(sc, **changes))
+
+
+def test_steps_like_the_numpy_env_on_a_scenario() -> None:
+    from sdc.sim.scenarios import Start
+
+    start = Start(s=(0.0, 1.0), direction=0, heading=(-0.6, 0.6), lateral=(-0.5, 0.5),
+                  speed=(1.0, 4.0), yaw_rate=(-1.0, 1.0))  # fmt: skip
+    track = scenario_track(
+        start=start, disturbances={"pull": 0.5, "sensitivity": 0.5}, stall_seconds=1.0
+    )
+    s = EnvSettings(cars=8, drift=True, lidar=LidarSettings(noise=0.0))
+    car = Car.builtin("drifter")
+    ref = BatchedEnv(car, track, s, seed=1)
+    ref.reset(track=track)
+    assert ref.disturbances.active and np.ptp(ref.state.vx) > 0
+    env = JaxEnv(car, [track], s, 8)
+    assert env.disturbed and env.scenarios
+    assert float(env.tracks.stall[0]) == 1.0 and float(env.tracks.res[0]) == pytest.approx(0.1)
+    step = jax.jit(env.step)
+    rng = np.random.default_rng(0)
+    ended = 0
+    for k in range(150):
+        a = np.column_stack(
+            [rng.uniform(-1, 1, 8), rng.uniform(-0.3, 1, 8), (rng.random(8) < 0.1) * 1.0]
+        )
+        cars, out = step(as_cars(ref), jnp.asarray(a, jnp.float32), jax.random.key(k))
+        r = ref.step(a)
+        assert (np.asarray(out.end) == r.end).all()
+        live = ~(r.terminated | r.truncated)
+        ended += int((~live).sum())
+        for name in ("x", "y", "vx", "vy", "yaw_rate"):
+            got = np.asarray(getattr(cars, name))[live]
+            assert got == pytest.approx(getattr(ref.state, name)[live], abs=2e-3), name
+        obs = np.array(out.obs)
+        boundary = np.asarray(cars.segment) != ref.segment
+        obs[boundary, -2] = r.obs[boundary, -2]
+        assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
+        assert np.asarray(out.terms) == pytest.approx(r.terms, abs=2e-3)
+    assert ended > 0
+
+
+def test_places_cars_as_the_scenario_says() -> None:
+    from sdc.jax.sim.track import sdf_at
+    from sdc.sim.scenarios import Start
+
+    start = Start(s=(0.2, 0.3), direction=-1, heading=(math.pi, math.pi), lateral=(0.3, 0.3),
+                  speed=(2.0, 3.0), yaw_rate=(0.5, 0.5))  # fmt: skip
+    sc_track = scenario_track(start=start, disturbances={"hidden": 1.0})
+    plain = TrackPool(2, seed=3).tracks[1]
+    env = JaxEnv(Car.builtin(), [plain, sc_track], EnvSettings(), 512, weights=[0.3, 0.7])
+    cars, obs = env.reset(jax.random.key(0))
+    on = np.asarray(cars.track) == 1
+    assert 0.6 < on.mean() < 0.8
+    vx, yr = np.asarray(cars.vx), np.asarray(cars.yaw_rate)
+    assert (vx[on] >= 2 - 1e-5).all() and (vx[on] <= 3 + 1e-5).all() and (vx[~on] == 0).all()
+    assert yr[on] == pytest.approx(0.5) and (yr[~on] == 0).all()
+    assert (np.asarray(cars.direction)[on] == -1).all()
+    frac = np.asarray(cars.s)[on] / sc_track.length
+    assert (frac > 0.19).all() and (frac < 0.31).all()
+    # turned round from a car driving the wrong way: facing the track's own direction
+    assert np.abs(np.asarray(obs)[on, -2]) == pytest.approx(1.0, abs=0.05)
+    # the scenario's faults, on its track only
+    due = np.asarray(cars.disturb_at)[:, 3] < NEVER
+    assert due[on].all() and not due[~on].any()
+    # each map at its own resolution
+    for i, t in enumerate([plain, sc_track]):
+        pts = t.centerline[::7] + np.random.default_rng(i).normal(0, 0.4, t.centerline[::7].shape)
+        got = sdf_at(env.tracks, jnp.full(len(pts), i), jnp.asarray(pts[:, 0]),
+                     jnp.asarray(pts[:, 1]))  # fmt: skip
+        assert np.asarray(got) == pytest.approx(t.distance(pts), abs=1e-4)
+
+
+def test_generalist_trains_on_scenarios_and_resumes(tmp_path) -> None:
+    from sdc.jax.training.trainer import JaxTrainer
+    from sdc.sim.scenarios import library
+    from sdc.training.context import GeneralistSettings
+    from sdc.training.scenarios import ScenarioSettings
+
+    folder = tmp_path / "lib"
+    library.build(3, 0, folder, ["gravel_hairpin"])
+    s = small_jax_run(
+        eval_every=1_500,
+        checkpoint_every=1_500,
+        log_every=1_000,
+        eval_seconds=2.0,
+        keep_episodes=False,
+        generalist=GeneralistSettings(enabled=True, advance_laps=-1.0),
+        scenarios=ScenarioSettings(library=str(folder), count=3, share=0.7, eval_per_family=1),
+    )
+    trainer = JaxTrainer(tmp_path / "run", s)
+    assert len(trainer.held_out) == 1 and trainer.env.scenarios
+    assert int(trainer.env.tracks.length.shape[0]) == 3  # a generated track and 2 scenarios
+    trainer.run()
+    rows = (tmp_path / "run" / "scenarios.csv").read_text().splitlines()
+    assert rows[0].startswith("transitions,group,name,scenarios,laps,progress,crash_rate")
+    names = {r.split(",")[2] for r in rows[1:]}
+    assert {"gravel_hairpin", "drift", "brake", "grip"} <= names
+    assert len(rows) == 1 + 2 * 4  # two evaluations, a family and three skills each
+    assert trainer.curriculum is not None and trainer.curriculum.name == "weights sampled"
+    again = JaxTrainer(tmp_path / "run")
+    assert again.transitions >= 3_000 and len(again.held_out) == 1

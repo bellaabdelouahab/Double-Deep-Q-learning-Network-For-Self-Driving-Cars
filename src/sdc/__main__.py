@@ -57,6 +57,19 @@ def build_parser() -> argparse.ArgumentParser:
     cloud.add_argument(
         "--wait", action="store_true", help="with --kaggle: follow it, then import the runs"
     )
+    scen = commands.add_parser("scenarios", help="build, list and look at scenario libraries")
+    which = scen.add_subparsers(dest="action", required=True)
+    build = which.add_parser("build", help="draw every family into a library folder")
+    build.add_argument("--per-family", type=int, default=25, help="instances of each family")
+    build.add_argument("--seed", type=int, default=0)
+    build.add_argument("--out", required=True, help="folder (in the data folder, or a path)")
+    build.add_argument("--family", action="append", help="only these families")
+    listing = which.add_parser("list", help="the families, their skills and counts")
+    listing.add_argument("library", nargs="?", help="also count a library's instances")
+    sheet = which.add_parser("gallery", help="thumbnails of a library in one PNG")
+    sheet.add_argument("library", help="library folder (in the data folder, or a path)")
+    sheet.add_argument("--out", required=True, help="PNG file to write")
+    sheet.add_argument("--per-family", type=int, default=2, help="thumbnails of each family")
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
@@ -213,6 +226,50 @@ def cloud_kaggle(args: argparse.Namespace) -> int:
     return 0 if state.startswith("complete") and zips else 1
 
 
+def scenarios(args: argparse.Namespace) -> int:
+    from collections import Counter
+    from pathlib import Path
+
+    from sdc.sim.scenarios import FAMILIES, SKILLS, catalog  # noqa: F401 - registers families
+    from sdc.sim.scenarios import library as lib
+
+    def folder(name: str) -> Path:
+        path = Path(name).expanduser()
+        return path if path.is_absolute() or path.exists() else data_dir() / path
+
+    if args.action == "build":
+        out = folder(args.out)
+        unknown = sorted(set(args.family or ()) - set(FAMILIES))
+        if unknown:
+            print(f"no such families: {', '.join(unknown)}")
+            return 1
+        rows, failed = lib.build(args.per_family, args.seed, out, args.family)
+        print(f"{len(rows)} scenarios in {out}")
+        for name, why in failed.items():
+            print(f"  skipped {name}: {why}")
+        return 0
+    if args.action == "list":
+        counts: Counter[str] = Counter()
+        if args.library:
+            index = lib.write_index(folder(args.library))
+            counts = Counter(row["family"] for row in index)
+        for name in sorted(FAMILIES):
+            fam = FAMILIES[name]
+            have = f"{counts[name]:5d}  " if args.library else ""
+            print(f"{name:28} {have}{','.join(fam.skills):28} {fam.note}")
+        per_skill = Counter(skill for fam in FAMILIES.values() for skill in fam.skills)
+        print(f"{len(FAMILIES)} families; per skill: "
+              + ", ".join(f"{s} {per_skill[s]}" for s in SKILLS))  # fmt: skip
+        if args.library:
+            print(f"{sum(counts.values())} scenarios in the library")
+        return 0
+    from sdc.sim.scenarios.gallery import gallery
+
+    n = gallery(folder(args.library), Path(args.out), args.per_family)
+    print(f"{n} thumbnails in {args.out}")
+    return 0
+
+
 def bench(cars: int, seconds: float, train: bool = False) -> None:
     import time
 
@@ -349,6 +406,14 @@ def main(argv: list[str] | None = None) -> int:
         except (subprocess.CalledProcessError, FileNotFoundError):
             print("needs a git checkout with the commit pushed and the settings files in it")
             return 1
+        except SettingsError as e:
+            print(e)
+            return 1
+    elif args.command == "scenarios":
+        from sdc.settings import SettingsError
+
+        try:
+            return scenarios(args)
         except SettingsError as e:
             print(e)
             return 1

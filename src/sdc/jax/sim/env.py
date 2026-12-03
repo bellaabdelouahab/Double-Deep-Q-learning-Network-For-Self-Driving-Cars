@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
@@ -27,7 +28,6 @@ from sdc.sim.env import (
     End,
     EnvSettings,
     motion_inputs,
-    onset_steps,
 )
 from sdc.sim.lidar import beam_angles
 from sdc.sim.physics import GRAVITY, STOP_SPEED, drift_params, grip_params
@@ -35,7 +35,7 @@ from sdc.sim.track import Track
 
 from . import collision, lidar
 from .physics import Cars, step_drift, step_grip
-from .track import pose_at, project, stack_tracks, wrap
+from .track import DISTURB, disturbances, pose_at, project, stack_tracks, wrap
 
 DISTURBANCE = ("disturb_at", "pull", "brake_kept", "gain", "hidden")  # `Cars` fields
 
@@ -54,14 +54,30 @@ class Step(NamedTuple):
 class JaxEnv:
     """Static settings and device arrays; `reset` and `step` are pure and jit-compile."""
 
-    def __init__(self, car: Car, tracks: list[Track], settings: EnvSettings, cars: int) -> None:
+    def __init__(
+        self,
+        car: Car,
+        tracks: list[Track],
+        settings: EnvSettings,
+        cars: int,
+        weights: Sequence[float] | None = None,
+    ) -> None:
+        """`weights`: the chance of each track as a car starts an episode; None, all alike.
+        Tracks carrying a scenario (`Track.scenario`) start cars and disturb them its way."""
         s = self.settings = settings
         if s.observation != "sim" or s.action_delay or s.observation_delay:
             raise SettingsError("the JAX env has the 'sim' observation and no delays")
         if s.randomise.active or s.obstacles.per_10m > 0 or s.lidar.sweep:
             raise SettingsError("the JAX env has no randomisation, obstacles or LiDAR sweep")
         self.n = cars
-        self.tracks, self.res = stack_tracks(tracks, s)
+        self.tracks = stack_tracks(tracks, s)
+        self.disturbed = any(disturbances(t, s).active for t in tracks)
+        self.scenarios = any(t.scenario is not None for t in tracks)
+        self.logits = None
+        if weights is not None and len(set(weights)) > 1:
+            if len(weights) != len(tracks):
+                raise SettingsError("one weight per track")
+            self.logits = jnp.log(jnp.asarray(weights) / sum(weights))
         # the NumPy env works out everything that doesn't change, the context included
         ref = BatchedEnv(car, tracks[0], s.replace(cars=1), seed=0)
         self.params = p = ref.params
@@ -83,12 +99,10 @@ class JaxEnv:
     # --- the simulator pieces, on this env's tracks and car ---
 
     def clearance(self, c: Cars) -> jax.Array:
-        return collision.clearance(self.tracks, self.res, self.samples, self.radius, c)
+        return collision.clearance(self.tracks, self.samples, self.radius, c)
 
     def lidar(self, c: Cars, key: jax.Array | None = None) -> jax.Array:
-        return lidar.scan(
-            self.tracks, self.res, self.settings.lidar, self.mount, self.angles, c, key
-        )
+        return lidar.scan(self.tracks, self.settings.lidar, self.mount, self.angles, c, key)
 
     def observe(self, c: Cars, key: jax.Array) -> jax.Array:
         """`BatchedEnv._observe` for the "sim" observation."""
@@ -113,29 +127,38 @@ class JaxEnv:
             axis=1,
         )
         obs = jnp.clip(obs, -OBS_LIMIT, OBS_LIMIT).astype(jnp.float32)
-        if s.disturbances.active:  # sensor dropout
+        if self.disturbed:  # sensor dropout
             dark = c.hidden & (c.steps >= c.disturb_at[:, HIDDEN])[:, None]
             obs = jnp.where(dark, 0.0, obs)
         return obs
 
-    def disturbances(self, key: jax.Array) -> tuple[jax.Array, ...]:
-        """`BatchedEnv._draw_disturbances` for every car: `Cars`' disturbance fields."""
-        s, d, n = self.settings, self.settings.disturbances, self.n
-        if not d.active:
+    def disturbances(self, key: jax.Array, track: jax.Array) -> tuple[jax.Array, ...]:
+        """`BatchedEnv._draw_disturbances` for every car, each with its track's disturbance
+        settings: `Cars`' disturbance fields."""
+        s, n, tr = self.settings, self.n, self.tracks
+        if not self.disturbed:
             return self._undisturbed()
+        row = tr.disturb[track]  # (n, len(DISTURB))
+
+        def column(name: str) -> jax.Array:
+            return row[:, DISTURB.index(name)]
+
+        def pair(name: str) -> tuple[jax.Array, jax.Array]:
+            i = DISTURB.index(name)
+            return row[:, i], row[:, i + 1]
+
         k = jax.random.split(key, 10)
-        lo, hi = onset_steps(s)
-        at = jax.random.randint(k[0], (n, 4), lo, hi + 1, jnp.int32)
-        chance = jnp.array([d.pull, d.brake_failure, d.sensitivity, d.hidden])
-        happens = jax.random.uniform(k[1], (n, 4)) < chance
-        uniform = lambda key, lo_hi, shape=(n,): jax.random.uniform(  # noqa: E731
-            key, shape, minval=lo_hi[0], maxval=lo_hi[1]
+        lo, hi = tr.onset[track, 0], tr.onset[track, 1]
+        at = jax.random.randint(k[0], (n, 4), lo[:, None], hi[:, None] + 1, jnp.int32)
+        happens = jax.random.uniform(k[1], (n, 4)) < row[:, :4]
+        uniform = lambda key, lo_hi: jax.random.uniform(  # noqa: E731
+            key, (n,), minval=lo_hi[0], maxval=lo_hi[1]
         )
         side = jnp.where(jax.random.bernoulli(k[3], 0.5, (n,)), 1.0, -1.0)
         beams = s.lidar.beams
-        share = uniform(k[6], d.hidden_beams)
+        share = uniform(k[6], pair("hidden_beams"))
         rank = jnp.argsort(jnp.argsort(jax.random.uniform(k[7], (n, beams)), axis=1), axis=1)
-        motion = jax.random.uniform(k[8], (n,)) < d.hidden_motion
+        motion = jax.random.uniform(k[8], (n,)) < column("hidden_motion")
         hidden = jnp.concatenate(
             [
                 rank < jnp.round(share * beams)[:, None],
@@ -146,9 +169,9 @@ class JaxEnv:
         )
         return (
             jnp.where(happens, at, NEVER),
-            uniform(k[2], d.pull_size) * side,
-            uniform(k[4], d.brake_kept),
-            jnp.stack([uniform(k[5], d.steer_gain), uniform(k[9], d.throttle_gain)], 1),
+            uniform(k[2], pair("pull_size")) * side,
+            uniform(k[4], pair("brake_kept")),
+            jnp.stack([uniform(k[5], pair("steer_gain")), uniform(k[9], pair("throttle_gain"))], 1),
             hidden,
         )
 
@@ -175,29 +198,45 @@ class JaxEnv:
         return jnp.stack([steer, throttle, u[:, 2] * kept], axis=1)
 
     def _place(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:
-        """Fresh episodes for the masked cars: a random track, start point and direction."""
+        """Fresh episodes for the masked cars: a random track, and a start on it as its row of
+        `Tracks.start` says (anywhere, either way round, for a track without a scenario)."""
         s, tr, n = self.settings, self.tracks, self.n
         k1, k2, k3 = jax.random.split(key, 3)
-        track = jax.random.randint(k1, (n,), 0, tr.length.shape[0])
-        if s.random_start:
-            start = jax.random.uniform(k2, (n,)) * tr.length[track]
+        if self.logits is None:
+            track = jax.random.randint(k1, (n,), 0, tr.length.shape[0])
         else:
+            track = jax.random.categorical(k1, self.logits, shape=(n,))
+        if not s.random_start:
             raise SettingsError("the JAX env starts cars at random points")
-        direction = (
-            jnp.where(jax.random.bernoulli(k3, 0.5, (n,)), 1.0, -1.0)
-            if s.both_directions
-            else jnp.ones(n)
-        )
+        st = tr.start[track]  # (n, len(START))
+        u = jax.random.uniform(k2, (n,))
+        start = (st[:, 0] + u * (st[:, 1] - st[:, 0])) * tr.length[track]
+        either = jnp.where(jax.random.bernoulli(k3, 0.5, (n,)), 1.0, -1.0)
+        direction = jnp.where(st[:, 2] == 0, either, st[:, 2])
         x, y, yaw, i = pose_at(tr, track, start, direction)
-        seg, arc, lat = project(tr, track, x, y, i)
         zero = jnp.zeros(n)
+        speed = yaw_rate = zero
+        if self.scenarios:  # turned, off the centre line, moving: keys of their own
+            k = jax.random.split(jax.random.fold_in(key, 2), 4)
+            heading, lateral, speed, yaw_rate = (
+                jax.random.uniform(k[j], (n,), minval=st[:, 3 + 2 * j], maxval=st[:, 4 + 2 * j])
+                for j in range(4)
+            )
+            half = tr.width[track, i] / 2
+            room = jnp.maximum(half - self.params.width / 2 - 0.05, 0.0)
+            off = jnp.clip(lateral * half, -room, room)
+            x, y = x - jnp.sin(yaw) * off, y + jnp.cos(yaw) * off
+            yaw = wrap(yaw + heading)
+        seg, arc, lat = project(tr, track, x, y, i)
         fresh = Cars(
-            x, y, yaw, *(zero for _ in range(8)),
+            x, y, yaw, speed, zero, yaw_rate, zero, zero, zero, zero, speed,
             track=track, segment=seg, s=arc, lateral=lat, direction=direction,
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
             # a key of its own, so the draws above stay what they were without disturbances
-            **dict(zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1)), strict=True)),
+            **dict(
+                zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1), track), strict=True)
+            ),
         )  # fmt: skip
         pick = lambda new, old: jnp.where(  # noqa: E731
             mask.reshape(mask.shape + (1,) * (old.ndim - 1)), new, old
@@ -232,7 +271,7 @@ class JaxEnv:
             inside = jnp.clip(1 - dist / found[..., 2], 0.0, 1.0)
             mu = self.drift[5] * jnp.min(1 - inside * (1 - found[..., 3]), axis=1)
         # what reaches the wheels; the policy (and the jerk term) see what it chose
-        w = self._disturb(c, u) if s.disturbances.active else u
+        w = self._disturb(c, u) if self.disturbed else u
 
         def substep(_: int, carry: tuple[Cars, jax.Array]) -> tuple[Cars, jax.Array]:
             c, crash = carry
@@ -272,7 +311,7 @@ class JaxEnv:
 
         body_slip = jnp.abs(jnp.arctan2(c.vy, jnp.abs(c.vx) + 1e-9))
         spin = (body_slip > math.radians(s.drift_reward.spin_deg)) & (c.vx > s.blend_speed)
-        stall = c.stall_time >= s.stall_seconds
+        stall = c.stall_time >= tr.stall[c.track]
         end = jnp.where(crash, End.CRASH, jnp.where(spin, End.SPIN, jnp.where(stall, End.STALL, 0)))
         terminated = end != End.NONE
         truncated = ~terminated & (c.steps >= s.max_steps)
