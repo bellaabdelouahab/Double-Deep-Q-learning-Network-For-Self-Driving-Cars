@@ -333,7 +333,7 @@ def _drift(
             limit_f, limit_r = mu_f * load_f, mu_r * load_r
             # the handbrake pulls the rear wheels back, and locks them once it beats the grip
             hb_force = pull * hb_strength * mu * static_r
-            locked = hb_force >= limit_r
+            locked, spin = hb_force >= limit_r, 0.0
             if pull > 0 and u > STOP_SPEED:
                 fx_r -= hb_force
             fx_f = min(max(fx_f, -limit_f), limit_f)
@@ -347,6 +347,8 @@ def _drift(
                 fx_r = -limit_r * sx / norm
                 fy_r = -limit_r * sy / norm
             else:
+                # what the tyre can't pass to the road spins the wheel up
+                spin = min(max(fx_r - limit_r, 0.0) / limit_r, 1.0)
                 fx_r = min(max(fx_r, -limit_r), limit_r)
                 fy_r = _tyre_force(slip_r[i], load_r, mu_r, tyre_b, tyre_c)
                 room_r = math.sqrt(max(limit_r * limit_r - fx_r * fx_r, 0.0))
@@ -363,8 +365,8 @@ def _drift(
             yaw_rate[i] = w * dyr + (1 - w) * kr
         else:
             vx[i], vy[i], yaw_rate[i] = kvx, kvy, kr
-            locked = False
-        wheel[i] = 0.0 if locked else vx[i]
+            locked, spin = False, 0.0
+        wheel[i] = 0.0 if locked else vx[i] * (1 + spin) + spin
 
         # semi-implicit Euler: the new velocities move the car
         c, s = math.cos(yaw[i]), math.sin(yaw[i])
