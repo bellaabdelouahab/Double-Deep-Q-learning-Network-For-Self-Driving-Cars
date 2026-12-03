@@ -248,6 +248,7 @@ def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
 
     from sdc.agents.base import Transitions
     from sdc.agents.sac import SAC, SACSettings
+    from sdc.sim.rewards import TERMS
 
     agent = SAC(obs_size, context_size, SACSettings(replay_size=10_000))
     rng = np.random.default_rng(0)
@@ -259,10 +260,16 @@ def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
     stop = np.zeros(n, bool)
     agent.add(
         Transitions(
-            rand(obs_size), rand(context_size), rand(3), rand(5), rand(obs_size), stop, stop
+            rand(obs_size),
+            rand(context_size),
+            rand(3),
+            rand(len(TERMS)),
+            rand(obs_size),
+            stop,
+            stop,
         )
     )
-    keep = lambda k: np.full((k, 5), np.nan)  # noqa: E731 - the weights they were stored with
+    keep = lambda k: np.full((k, len(TERMS)), np.nan)  # noqa: E731 - the weights they were stored with
     device = "GPU" if tf.config.list_physical_devices("GPU") else "CPU"
     # the trainer asks for a few steps per env step; a bigger chunk shows the call overhead
     for steps in (4, 32):

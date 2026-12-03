@@ -15,7 +15,7 @@ from sdc.sim import rewards
 # relabelling only has to overwrite these entries.
 WEIGHT_SLOTS = len(rewards.TERMS)
 
-# returns reward weights for a batch, shape (batch, 5)
+# returns reward weights for a batch, shape (batch, WEIGHT_SLOTS)
 WeightSampler = Callable[[int], np.ndarray]
 
 

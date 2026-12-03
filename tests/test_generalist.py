@@ -60,8 +60,9 @@ def test_context_follows_each_car():
     e.reset()
     ctx = e.context
     assert ctx.shape == (3, e.context_size)
-    assert ctx[:, -6] == pytest.approx([-1, 1, 1])  # drift flag, before the weights
-    assert ctx[1, -7:] == pytest.approx(w[1] / w[1].sum())
+    k = len(rewards.TERMS)
+    assert ctx[:, -k - 1] == pytest.approx([-1, 1, 1])  # drift flag, before the weights
+    assert ctx[1, -k:] == pytest.approx(w[1] / w[1].sum())
     reward = e.step(np.zeros((3, 3))).reward
     terms = e.step(np.zeros((3, 3))).terms
     assert e.car_weights == pytest.approx(w) and reward.shape == (3,)
@@ -123,8 +124,9 @@ def test_trainer_moves_through_the_stages_and_resumes(tmp_path):
     rows = (tmp_path / "run" / "train.csv").read_text().splitlines()
     assert rows[0].split(",")[2] == "stage"
     stored = trainer.agent.replay.context[: trainer.agent.replay.size]
-    assert len(np.unique(stored[:, -6])) == 2  # drift on and off both driven
-    assert len(np.unique(stored[:, -1])) > 2  # and many drift weights
+    k = len(rewards.TERMS)
+    assert len(np.unique(stored[:, -k - 1])) == 2  # drift on and off both driven
+    assert len(np.unique(stored[:, rewards.DRIFT - k])) > 2  # and many drift weights
 
     resumed = Trainer(tmp_path / "run")
     assert resumed.curriculum is not None and resumed.curriculum.stage == 2

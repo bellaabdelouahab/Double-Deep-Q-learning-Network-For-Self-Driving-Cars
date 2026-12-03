@@ -48,7 +48,7 @@ DISCRETE_ACTIONS = np.array(
     [(s, t, h) for s in STEER_LEVELS for t in THROTTLE_LEVELS for h in (0.0, 1.0)]
 )
 
-# draws reward weights (k, 5) and drift on/off (k,) for k cars starting an episode
+# draws reward weights (k, len(rewards.TERMS)) and drift on/off (k,) for k cars starting an episode
 ContextSampler = Callable[[np.random.Generator, int], tuple[Array, Array]]
 
 
