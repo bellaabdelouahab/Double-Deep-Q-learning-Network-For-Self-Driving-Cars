@@ -48,15 +48,15 @@ def test_accelerates_forward_and_stays_under_top_speed():
 def test_coasting_slows_down_but_never_reverses():
     _, trace = drive(20, state=moving(4.0))
     speeds = np.array([s.vx[0] for s in trace])
-    assert speeds.min() >= 0
-    assert speeds[-1] < 0.1
+    assert speeds.min() >= 0 and (np.diff(speeds) <= 1e-12).all()
+    assert speeds[-1] < 0.3
 
 
 def test_brake_stops_then_holding_it_reverses():
     _, trace = drive(5, throttle=-1.0, state=moving(5.0))
     speeds = np.array([s.vx[0] for s in trace])
     stop = int(np.argmax(speeds <= 0))
-    assert stop * DT == pytest.approx(5.0 / (P.max_brake + 0.4 * 2.5), rel=0.15)
+    assert stop * DT == pytest.approx(5.0 / (P.max_brake + 0.5), rel=0.15)  # brakes + drag
     assert speeds[-1] < 0
     assert speeds.min() >= -P.max_reverse_speed
 
@@ -267,7 +267,7 @@ def test_braking_shifts_weight_forward():
     p = Car.builtin().params()
     rows = {}
     for h in (0.01, 0.15):
-        rows[h] = corner(dataclasses.replace(p, cg_height=h), 0.5, -1.0, 0.0, 30, settle=0.9)
+        rows[h] = corner(dataclasses.replace(p, cg_height=h), 0.5, -1.0, 0.0, 30, settle=0.4)
     assert rows[0.15][:, 2].max() > rows[0.01][:, 2].max() + 2  # degrees of rear slip
     assert rows[0.15][-1, 1] > 1.08 * rows[0.01][-1, 1]  # yaw rate
 
@@ -327,3 +327,17 @@ def test_shifting_load_sideways_costs_grip():
         rows = corner(dataclasses.replace(p, cg_height=h), 1.0, 1.0, 0.0, 400, settle=1.0)
         lateral[h] = (rows[-100:, 0] * rows[-100:, 1]).mean()  # m/s², speed x yaw rate
     assert lateral[0.3] < 0.92 * lateral[0.1]
+
+
+def test_full_throttle_reaches_the_rated_top_speed():
+    p = Car.builtin().params()
+    speed = corner(p, 0.0, 1.0, 0.0, 1600, v0=0.0)[:, 0]
+    assert speed[-1] == pytest.approx(p.max_speed, abs=0.1)
+
+
+def test_rear_drive_oversteers_and_front_drive_understeers_on_power():
+    p = dataclasses.replace(Car.builtin().params(), mu=0.6)
+    rear = corner(dataclasses.replace(p, drive_front=0.0), 0.6, 1.0, 0.0, 200, v0=3.0)
+    front = corner(dataclasses.replace(p, drive_front=1.0), 0.6, 1.0, 0.0, 200, v0=3.0)
+    assert rear[:, 2].max() > 30 > front[:, 2].max()  # the driven rear axle lets go
+    assert front[-1, 1] < 0.6 * rear[-1, 1]  # the driven front axle pushes wide

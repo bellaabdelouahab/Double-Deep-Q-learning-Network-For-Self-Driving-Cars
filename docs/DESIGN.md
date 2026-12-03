@@ -231,7 +231,8 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 - **Load transfer:** the normal loads shift with longitudinal acceleration, `ΔN = m·a·h/L` with the centre-of-gravity height `cg_height` (default 12% of length). Braking loads the front and lightens the rear, so braking into a corner rotates the car (trail braking) and lifting off can step the rear out; power loads the rear. Sideways, the outer tyre of each axle takes load from the inner one; with tyre load sensitivity (`tyre.load_sensitivity`, friction falling with load) the pair then grips less than the axle would alone, so a tall car corners with less grip, as real ones do.
 - Longitudinal force from throttle and brake, brakes split by the current loads. The combined force per tyre is limited to `μ·N` (friction circle), so braking or accelerating in a turn reduces grip; power oversteer and front lock-up (understeer) come out of it.
 - **Handbrake, proportional:** it pulls the rear wheels back with up to `handbrake` × the rear tyres' static grip. A light pull brakes the rear and, through the friction circle, already eases its sideways grip; once the pull beats the rear grip, the wheels lock: a locked wheel spends all its grip on friction against the way it slides, so the rear swings out.
-- **Drive:** the motor follows the throttle with a first-order lag (`motor_lag`, 60 ms), on top of the servo's steering rate. Rolling drag plus air drag (`drag` × speed²).
+- **Drive:** the motor follows the throttle with a first-order lag (`motor_lag`, 60 ms), on top of the servo's steering rate. Rolling drag plus air drag (`drag` × speed²). The motor curve is calibrated so that full throttle really reaches `max_speed` against both drags (before this, every car topped out near 4.8 m/s of its rated 8).
+- **Drivetrain:** `drive_front` splits the motor force between the axles (0 rear drive, 1 front drive, between for 4WD); braking stays on both. On low grip, power at the rear swings the tail out and power at the front pushes the nose wide, as on a real car.
 - **Surface:** optional low-grip patches (`surface`, dust or a wet spot) scale μ where they lie, fading out at their edge. They are drawn in the viewer but not observed, as a driver doesn't see them either.
 - **Low speed:** below a blend speed the model blends into the kinematic model, as F1TENTH's simulator does. The blend speed is chosen from the time step so the dynamic model stays stable above it (starting value 1.5 m/s at 200 Hz). A test sweeps speeds and steering to prove there is no blow-up.
 
@@ -274,7 +275,7 @@ All values scaled to roughly [-1, 1]. The profile is a setting stored with every
 
 One action format for every setting, so one model fits all:
 
-- **Continuous (SAC):** steering target ∈ [-1, 1], throttle/brake ∈ [-1, 1] (negative is brake, then reverse at standstill), handbrake ∈ [0, 1] (applied above 0.5).
+- **Continuous (SAC):** steering target ∈ [-1, 1], throttle/brake ∈ [-1, 1] (negative is brake, then reverse at standstill), handbrake ∈ [0, 1] (proportional).
 - **Discrete (DDQN):** 5 steering levels × 3 throttle (accelerate, coast, brake) × 2 handbrake = 30 actions. Five levels give the finer correction that holding a slide needs.
 
 With drift off, the handbrake is a rear brake (section 6.3). The format never changes.
