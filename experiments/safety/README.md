@@ -40,3 +40,21 @@ obstacles, 24 layouts:
 safe outcome. On clean tracks it also stops in half the drives: in tight corners the arc the
 car is on runs into the outer wall before the policy turns in. The rule needs the policy's
 own plan (or a few steps of look-ahead) to tell a corner from an obstacle.
+
+**Braking for the arc the policy steers for**, not the one it is on, removes the false alarm
+of a corner it is already turning into and keeps the brake for what is really in the way.
+Same model, same layouts: hits 0% with obstacles and on clean tracks (the clean hit was a
+spin into a wall), but it stops 75% of clean drives: this racer drives closer to walls than
+its stopping distance, as a race driver at the limit does.
+
+`sac_shielded.json`: train with the brake in the loop (`safety`), so stopping costs the policy
+time and it learns to drive inside its stopping envelope (shielded RL, Alshiekh et al. 2018).
+`sac_obstacles2`, trained 500k with obstacles but no shield, still hit 92% of unseen layouts.
+
+**Graded, not all-or-nothing** (the user's call: a real car doesn't slam the brakes for
+something far away). The guard works out the deceleration a stop in the free room ahead
+needs, leaves the policy alone below `comfort` of the hardest stop, and above it brakes just
+as hard as needed. With `comfort` 0.3 it stepped in early and often against a policy that
+brakes late (braking 60% of the time, 12% hits); at 0.7: 0% hits on clean tracks, 8% with
+unseen obstacles, 92% safe stops. Shielded training is what should let it drive with less.
+Next for moving obstacles: closing speed from successive scans, or memory in the policy.
