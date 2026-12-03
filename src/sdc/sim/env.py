@@ -21,6 +21,7 @@ from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.collision import clearance, outline_samples
 from sdc.sim.lidar import Lidar, LidarSettings
+from sdc.sim.obstacles import ObstacleSettings, with_obstacles
 from sdc.sim.physics import (
     CarState,
     Controls,
@@ -120,6 +121,7 @@ class EnvSettings(Settings):
     drift_reward: DriftSettings = field(default_factory=DriftSettings)
     randomise: RandomiseSettings = field(default_factory=RandomiseSettings)
     surface: SurfaceSettings = field(default_factory=SurfaceSettings)
+    obstacles: ObstacleSettings = field(default_factory=ObstacleSettings)
 
     def validate(self) -> None:
         if self.cars < 1:
@@ -221,9 +223,20 @@ class BatchedEnv:
         elif isinstance(self.tracks, TrackPool):
             self.track = self.tracks.sample(self.rng)
         self.patches = patches(self.track, self.settings.surface)
+        self.bare_track, self.agent_steps = self.track, 0
         self._allocate()
         self._reset_cars(np.ones(self.n, dtype=bool))
+        if self.settings.obstacles.per_10m > 0:
+            self._lay_obstacles()
+            self._observe(np.ones(self.n, dtype=bool))  # see them from the start
         return self._delayed_obs()
+
+    def _lay_obstacles(self) -> None:
+        """A new obstacle layout on the bare track, clear of where the cars are now."""
+        o, st = self.settings.obstacles, self.state
+        count = round(o.per_10m * self.bare_track.length / 10)
+        here = np.column_stack([st.x, st.y])
+        self.track = with_obstacles(self.bare_track, count, o.radius, self.rng, here, o.clear)
 
     def step(self, actions: Array) -> Step:
         """Apply (cars, 3) actions: steer -1..1, throttle -1..1, handbrake 0..1."""
@@ -272,6 +285,10 @@ class BatchedEnv:
 
         progress = self._update_progress()
         self.steps += 1
+        self.agent_steps += 1
+        o = s.obstacles
+        if o.per_10m > 0 and self.agent_steps % max(1, round(o.every_seconds / self.agent_dt)) == 0:
+            self._lay_obstacles()
 
         body_slip = np.abs(np.arctan2(self.state.vy, np.abs(self.state.vx) + 1e-9))
         spin = (body_slip > math.radians(s.drift_reward.spin_deg)) & (self.state.vx > s.blend_speed)
