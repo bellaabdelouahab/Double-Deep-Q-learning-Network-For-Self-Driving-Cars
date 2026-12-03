@@ -26,3 +26,9 @@ Results at 400k (both on SAC schema 1, which held a half-pulled handbrake at res
 `style_weight3` slides (15% of the time past 10°, 3% past 25°) but crashes on 60-80% of
 120 s drives; `style_angle` never passes 10°: paying only from 10° gives no gradient from the
 small slips a policy finds first. `style_weight3_v2` repeats the first on schema 2.
+
+`style_weight3_v2` (schema 2): at 200k 7.18 laps in 120 s with no crashes, sliding past 10°
+24% of the time: the first policy that drifts and survives (`best.keras`). After that the
+drift pay outweighs the crash penalty: by 300k it slides past 10° 56% of the time and crashes
+every drive. `style_crash30.json` keeps drift 3 and raises crash to 30 (time to 0.15, so
+stopping still costs more than crashing).
