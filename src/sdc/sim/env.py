@@ -21,7 +21,7 @@ from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.collision import clearance, outline_samples
 from sdc.sim.lidar import Lidar, LidarSettings
-from sdc.sim.obstacles import ObstacleSettings, with_obstacles
+from sdc.sim.obstacles import ObstacleSettings, headings, lay_obstacles, walk
 from sdc.sim.physics import (
     CarState,
     Controls,
@@ -156,6 +156,9 @@ class Step:
 
 
 class BatchedEnv:
+    discs: Array = np.zeros((0, 3))  # obstacles: x, y, radius (sim/obstacles.py)
+    disc_velocity: Array = np.zeros((0, 2))
+
     def __init__(
         self,
         car: Car,
@@ -223,7 +226,8 @@ class BatchedEnv:
         elif isinstance(self.tracks, TrackPool):
             self.track = self.tracks.sample(self.rng)
         self.patches = patches(self.track, self.settings.surface)
-        self.bare_track, self.agent_steps = self.track, 0
+        self.agent_steps = 0
+        self.discs, self.disc_velocity = np.zeros((0, 3)), np.zeros((0, 2))
         self._allocate()
         self._reset_cars(np.ones(self.n, dtype=bool))
         if self.settings.obstacles.per_10m > 0:
@@ -232,11 +236,12 @@ class BatchedEnv:
         return self._delayed_obs()
 
     def _lay_obstacles(self) -> None:
-        """A new obstacle layout on the bare track, clear of where the cars are now."""
+        """A new obstacle layout, clear of where the cars are now."""
         o, st = self.settings.obstacles, self.state
-        count = round(o.per_10m * self.bare_track.length / 10)
+        count = round(o.per_10m * self.track.length / 10)
         here = np.column_stack([st.x, st.y])
-        self.track = with_obstacles(self.bare_track, count, o.radius, self.rng, here, o.clear)
+        self.discs = lay_obstacles(self.track, count, o.radius, self.rng, here, o.clear)
+        self.disc_velocity = headings(o.speed, self.rng, len(self.discs))
 
     def step(self, actions: Array) -> Step:
         """Apply (cars, 3) actions: steer -1..1, throttle -1..1, handbrake 0..1."""
@@ -248,6 +253,7 @@ class BatchedEnv:
         controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
         controls.handbrake[:] = applied[:, 2]  # proportional: a hard pull locks the rear
 
+        walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng)
         crash = np.zeros(n, dtype=bool)
         drifting = self.car_drift
         mixed = drifting.any() and not drifting.all()
@@ -270,7 +276,7 @@ class BatchedEnv:
                 step_drift(self.state, controls, drift_p, self.dt)
             else:
                 step_grip(self.state, controls, self.car_grip_p, self.dt)
-            hit = clearance(self.track, self.samples, self.state) <= 0
+            hit = clearance(self.track, self.samples, self.state, self.discs) <= 0
             if hit.any():
                 # stop the crashed cars where they hit instead of letting them drive on
                 st = self.state
@@ -438,7 +444,7 @@ class BatchedEnv:
         s, p, st = self.settings, self.params, self.state
         if scan_mask.any():
             self.scan[scan_mask] = self.lidar.scan(
-                self.track, st.subset(scan_mask), self.rng, self.car_noise[scan_mask]
+                self.track, st.subset(scan_mask), self.rng, self.car_noise[scan_mask], self.discs
             )
 
         motion = np.column_stack(

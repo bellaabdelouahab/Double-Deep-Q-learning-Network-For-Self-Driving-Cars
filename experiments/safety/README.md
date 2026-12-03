@@ -58,3 +58,17 @@ as hard as needed. With `comfort` 0.3 it stepped in early and often against a po
 brakes late (braking 60% of the time, 12% hits); at 0.7: 0% hits on clean tracks, 8% with
 unseen obstacles, 92% safe stops. Shielded training is what should let it drive with less.
 Next for moving obstacles: closing speed from successive scans, or memory in the policy.
+
+**Moving obstacles.** Obstacles are now discs the LiDAR and the crash check test directly
+(`world_at`), so they can walk: `obstacles.speed` and `turn_seconds` (a new random heading
+every so often, back the way they came as often as not). Walking at 0.75-1.5 m/s they beat
+the static guard (92% hits, 88% while the car was moving). `safety.walkers` assumes anything
+seen may walk at that speed, and widens the watched path by how far it could get before the
+car stops (the worst-case lateral rule of RSS, Shalev-Shwartz et al. 2017): hits while moving
+88% to 25%; most of the remaining hits are obstacles walking into a car that already stopped.
+
+| walking obstacles, 1.5 m/s | hit | hit while moving | stopped |
+|---|---|---|---|
+| no safety | 100% | 100% | 0% |
+| safety | 92% | 88% | 8% |
+| safety, walkers 1.5 | 54% | 25% | 46% |

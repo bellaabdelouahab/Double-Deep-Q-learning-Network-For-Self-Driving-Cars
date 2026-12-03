@@ -28,6 +28,9 @@ class SafetySettings(Settings):
     # below this share of the hardest stop the car can make, the policy is left to brake
     # itself; above it the guard brakes just as hard as the stop needs
     comfort: float = 0.7
+    # how fast things around may walk (m/s): anything seen beside the path counts as on it
+    # if it could step in before the car has stopped. 0 = everything stands still
+    walkers: float = 0.0
 
     def validate(self) -> None:
         if min(self.margin, self.latency, self.corridor) < 0 or not 0 < self.grip_share <= 1:
@@ -36,9 +39,12 @@ class SafetySettings(Settings):
             raise SettingsError("safety: comfort must be in [0, 1)")
 
 
-def clearance(env: BatchedEnv, corridor: float, steer: Array | None = None) -> Array:
+def clearance(
+    env: BatchedEnv, corridor: float, steer: Array | None = None, reach: Array | None = None
+) -> Array:
     """Metres ahead to the first LiDAR hit on each car's arc (cars,): the one `steer` (-1..1)
-    asks for, or the one it is driving now."""
+    asks for, or the one it is driving now. `reach` (cars,) widens the path by how far
+    something could walk into it meanwhile."""
     angles, d = env.lidar.angles, env.scan
     px, py = d * np.cos(angles), d * np.sin(angles)
     if steer is None:
@@ -49,7 +55,10 @@ def clearance(env: BatchedEnv, corridor: float, steer: Array | None = None) -> A
     hit = d < env.settings.lidar.max_range * 0.999
     # a hit stands for the wall halfway to the next beam, which can be wider than the car
     gap = d * (angles[1] - angles[0] if len(angles) > 1 else 0.0) / 2
-    on_path = hit & (px > 0) & (np.abs(py - bend) < env.params.width / 2 + corridor + gap)
+    wide = env.params.width / 2 + corridor + gap
+    if reach is not None:
+        wide = wide + np.asarray(reach)[:, None]
+    on_path = hit & (px > 0) & (np.abs(py - bend) < wide)
     return np.where(on_path, px, np.inf).min(axis=1)
 
 
@@ -60,7 +69,9 @@ def guard(env: BatchedEnv, controls: Array, s: SafetySettings) -> tuple[Array, n
     p, v = env.params, np.maximum(env.state.vx, 0.0)
     hardest = s.grip_share * min(p.max_brake, p.mu * GRAVITY)
     # room to stop in once the scan's age and the margin are taken off
-    room = clearance(env, s.corridor, np.asarray(controls)[:, 0]) - s.margin - v * s.latency
+    # anything that could walk into the path before the car stops counts as on it
+    reach = s.walkers * (s.latency + v / hardest)
+    room = clearance(env, s.corridor, np.asarray(controls)[:, 0], reach) - s.margin - v * s.latency
     needed = v**2 / (2 * np.maximum(room, 1e-3)) / hardest  # share of the hardest stop
     blocked = room <= 0
     brake = blocked | (needed > s.comfort)

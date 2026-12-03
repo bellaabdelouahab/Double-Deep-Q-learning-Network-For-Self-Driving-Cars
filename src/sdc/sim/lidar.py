@@ -15,7 +15,7 @@ from numba import njit
 
 from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
-from sdc.sim.field import sdf_at
+from sdc.sim.field import world_at
 from sdc.sim.physics import CarState
 from sdc.sim.track import Track
 
@@ -68,6 +68,7 @@ def trace(
     yaw: np.ndarray,
     angles: np.ndarray,
     max_range: float,
+    discs: np.ndarray,
 ) -> np.ndarray:
     """Distance along every beam to the first wall, shape (cars, beams); the origin and
     heading are per beam, shape (cars, beams)."""
@@ -78,7 +79,7 @@ def trace(
             dy = math.sin(yaw[i, b] + angles[b])
             t = 0.0
             for _ in range(MAX_STEPS):
-                d = sdf_at(sdf, ox, oy, res, x[i, b] + dx * t, y[i, b] + dy * t)
+                d = world_at(sdf, ox, oy, res, discs, x[i, b] + dx * t, y[i, b] + dy * t)
                 if d <= HIT_TOLERANCE:
                     break
                 t += d
@@ -101,9 +102,10 @@ class Lidar:
         state: CarState,
         rng: np.random.Generator | None = None,
         noise: Array | None = None,
+        discs: Array | None = None,
     ) -> Array:
         """Distances in metres, shape (cars, beams). Pass `rng` to add noise and dropout;
-        `noise` (cars,) replaces the setting's noise per car."""
+        `noise` (cars,) replaces the setting's noise per car; `discs` (k, 3) are obstacles."""
         beams = len(self.angles)
         # how long before the scan ends each beam fired; the first beam is the oldest
         age = np.zeros(beams)
@@ -119,7 +121,8 @@ class Lidar:
         x, y = x + c * mx - s * my, y + s * mx + c * my
         ox, oy = track.origin
         r = self.settings.max_range
-        d = trace(track.sdf, ox, oy, track.resolution, x, y, yaw, self.angles, r)
+        found = np.zeros((0, 3)) if discs is None else np.asarray(discs, dtype=np.float64)
+        d = trace(track.sdf, ox, oy, track.resolution, x, y, yaw, self.angles, r, found)
         if rng is not None:
             sigma = self.settings.noise if noise is None else np.asarray(noise)[:, None]
             if np.any(sigma > 0):
