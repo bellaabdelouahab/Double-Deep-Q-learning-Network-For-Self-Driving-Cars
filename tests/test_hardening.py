@@ -102,6 +102,15 @@ def test_each_car_sees_with_its_own_delay():
     assert first[0] == pytest.approx(e._obs[0][0])  # car 0, no delay, saw step 1 as it was
 
 
+def test_each_car_has_its_own_imu_offset():
+    e = env(cars=4, observation="hardware", randomise=RandomiseSettings(imu_bias=0.05))
+    e.reset()
+    assert e.imu_bias.std() > 0
+    still = e.step(np.zeros((4, 3))).obs  # standing still, the gyro reads its offset
+    gyro = e.settings.lidar.beams + 1
+    assert still[:, gyro] == pytest.approx(e.imu_bias[:, 0], abs=1e-6)
+
+
 def test_noise_per_car():
     e = env(cars=2, randomise=RandomiseSettings(lidar_noise=(0.0, 0.0)))
     e.reset()

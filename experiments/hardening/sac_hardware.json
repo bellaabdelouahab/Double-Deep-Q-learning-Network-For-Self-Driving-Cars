@@ -77,7 +77,8 @@
         0.03
       ],
       "extra_action_delay": 1,
-      "extra_observation_delay": 1
+      "extra_observation_delay": 1,
+      "imu_bias": 0.02
     }
   },
   "tracks": {

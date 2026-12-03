@@ -73,6 +73,9 @@ class RandomiseSettings(Settings):
     lidar_noise: tuple[float, float] | None = None  # None: the LiDAR's own setting
     extra_action_delay: int = 0  # up to this many steps on top of `action_delay`
     extra_observation_delay: int = 0
+    # spread of each car's constant IMU offset (gyro and accelerometer), in observation units;
+    # a real IMU reads a little off zero at rest, and differently on every unit
+    imu_bias: float = 0.0
 
     def validate(self) -> None:
         for name in ("mass", "grip", "power", "steer_rate"):
@@ -83,6 +86,8 @@ class RandomiseSettings(Settings):
             raise SettingsError("randomise.lidar_noise must be 0 <= low <= high")
         if self.extra_action_delay < 0 or self.extra_observation_delay < 0:
             raise SettingsError("extra delays can't be negative")
+        if self.imu_bias < 0:
+            raise SettingsError("randomise.imu_bias can't be negative")
 
     @property
     def active(self) -> bool:
@@ -345,6 +350,7 @@ class BatchedEnv:
         self.car_drift_p: Array = np.tile(self.drift, (n, 1))
         self.car_factors: Array = np.ones((n, 4))
         self.car_noise: Array = np.full(n, s.lidar.noise)
+        self.imu_bias: Array = np.zeros((n, 3))  # yaw rate, ax, ay
         self.action_delays: np.ndarray = np.full(n, s.action_delay)
         self.observation_delays: np.ndarray = np.full(n, s.observation_delay)
         r = s.randomise
@@ -427,6 +433,7 @@ class BatchedEnv:
                 self.accel / ACCEL_SCALE,
             ]
         )
+        motion[:, 2:] += self.imu_bias
         if s.motion_noise > 0:
             motion = motion + s.motion_noise * self.rng.standard_normal(motion.shape)
         parts = [self.scan / s.lidar.max_range, motion[:, :1]]
@@ -480,6 +487,8 @@ class BatchedEnv:
         self.car_drift_p[mask] = d
         if r.lidar_noise is not None:
             self.car_noise[mask] = rng.uniform(*r.lidar_noise, k)
+        if r.imu_bias > 0:
+            self.imu_bias[mask] = r.imu_bias * rng.standard_normal((k, 3))
         self.action_delays[mask] = s.action_delay + rng.integers(0, r.extra_action_delay + 1, k)
         self.observation_delays[mask] = s.observation_delay + rng.integers(
             0, r.extra_observation_delay + 1, k
