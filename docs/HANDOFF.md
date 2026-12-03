@@ -47,31 +47,42 @@ experiments so they don't mix with the user's own runs.
 The goal (the user's words): a professional drifter, fast and hungry for points, that uses
 drifting as a racing technique. Everything the plan needs is built; what remains is training.
 
-**Runs on the VPS** (`SDC_DATA_DIR=~/Self-Driving-Car/sdc-data-py312`, logs in `logs/`):
+**Runs on the VPS** (`SDC_DATA_DIR=~/Self-Driving-Car/sdc-data-py312`, logs in `logs/`).
+Stopped runs keep `best.keras` and their checkpoints and resume with the same command.
 
-| run | what | settings |
+| run | what | state |
 |---|---|---|
-| `ddqn_2m` | DDQN, grip physics, 2M transitions | `experiments/stability/ddqn_2m.json` (on the phase-3 branch) |
-| `sac_drift` | SAC, drift physics, progress 1 + speed 0.25 + drift 1, 2M | `experiments/drift/sac_drift.json` |
-| `sac_general` | SAC generalist curriculum, 3M | `experiments/generalist/sac_general.json` |
-| `sac_drift_v2` | SAC drift on the calibrated physics, low-grip patches, 2M | `experiments/drift/sac_drift_v2.json` |
+| `ddqn_2m` | DDQN, grip physics | done: best 3.57 laps at 1.4M, churn after |
+| `sac_drift` | SAC drift, old physics (4.8 m/s motor) | stopped at 700k, ~3.45 |
+| `sac_general` | generalist curriculum, old physics | stopped at 1.3M, 3.0-3.5 |
+| `sac_drift_v2` | SAC drift, calibrated physics, patches | stopped at 1.1M: best 4.51 laps / 6.27 m/s at 900k |
+| `sac_drifter` | same on the `drifter` car | stopped at ~1.2M: best 3.86 at 900k |
+| `style_weight3`, `style_angle` | 400k drift-style tests on `drifter` | running (`experiments/drift`) |
+| `sac_obstacles` | `sac_drift_v2` + obstacles, 500k | running (`experiments/safety`) |
 
-**Results so far** (eval laps, 16 drives on 4 held-out tracks):
+**Lessons from the night of 2026-12-02** (read these before training more):
 
-- `ddqn_2m` finished: best 3.57 at 1.4M, then churn (1.52 at 1.8M, 2.88 at 2M). Use the
-  best checkpoint, not the last.
-- `sac_drift`: 3.32 at 200k, 3.48-3.49 from 500k, no crashes since 200k.
-- `sac_general`: 3.42 at 100k, ~3.1-3.2 since while the curriculum mixes drift in.
-- A drift specialist can't drive grip physics (0.17 laps), which is what the generalist is for.
+- **Laps had a ceiling.** Episodes are 60 s, so laps <= speed x 60 / track length: ~4.5 on
+  the eval tracks at 6.3 m/s, 5.75 even at top speed. `sac_drift_v2` reached it with no
+  crashes; in 10-minute drives the same model does 45 laps (15 of 16 without a crash). Use
+  `eval_seconds` (longer eval drives) and read speed, not just laps. Training episodes stay
+  60 s on purpose: more resets, more variety. Timeouts are stored as truncation (bootstrapped),
+  so the 60 s doesn't teach the car the world ends.
+- **It doesn't drift.** `experiments/drift/slides.py`: `sac_drift_v2` never passes 10° of rear
+  slip; it races at the edge of grip. The drift reward (4-25° ramp, cap 1.5) doesn't buy real
+  slides. The style tests try a higher weight and a 10-35° band. Race vs drift contest is the
+  generalist's job: reward weights are inputs, so one model switches style.
+- **Unexpected things aren't handled.** `experiments/safety`: obstacles the policy never saw
+  crash it on ~100% of drives, and the safety brake alone doesn't help (it stops, can't go
+  round, stalls). Avoidance has to be trained (`sac_obstacles`); the brake stays as a last
+  resort. Moving obstacles would also need memory (stacked scans or a recurrent layer).
+- **Shorter experiments.** 300-500k with eval every 50k answers a question in 1-2 hours;
+  2M only for a final run.
+- **Network.** 2 x 256 is enough for one skill (no plateau on the training tracks). If it caps
+  with obstacles, try a 300k A/B at 2-3x width, and widen the trained model (Net2Net style)
+  instead of restarting.
 
-**Physics changed under the first three runs.** After they started, the motor was found to
-top out near 4.8 m/s of the rated 8 (rolling plus air drag ate the curve); PR 27 calibrates it
-so full throttle reaches `max_speed`. They were trained, and score, at the old speed. Also
-added since: front/rear drive split (`drive_front`), LiDAR sweep distortion (`lidar.sweep`, on
-in the hardware run), wheelspin on the rear encoder. `sac_drift_v2` is the first run on all of
-it; compare it with `sac_drift` by eval speed as well as laps.
-
-**Watching them.** `sdc runs` lists runs; `sdc replay sac_drift` plays the best evaluation, and
+**Watching them.** `sdc runs` lists runs; `sdc replay sac_drift_v2` plays the best evaluation, and
 the Library panel (6) steps through training. `sdc view sac_drift` drives with the run's own
 car, physics and weights. `python experiments/generalist/style.py <run folder>` drives one
 policy under five styles.
