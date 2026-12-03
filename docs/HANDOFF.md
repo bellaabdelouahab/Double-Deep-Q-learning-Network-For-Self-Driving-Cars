@@ -10,7 +10,7 @@ state of the work against it.
 - Send screenshots or GIFs of anything visual, after each step, for feedback.
 - Open a PR per piece of work, turn on Auto-fix for it, merge it once CI is green, and keep an
   eye on CI for `main` after merging. PR bodies end with the Claude Code line.
-- Ask before choosing the server stack for Phase 8 (cloud).
+- Ask before choosing the server stack for Phase 8 (cloud); for now it's skipped.
 - Long jobs (training, test suites, CI waits) go to the background; keep working meanwhile.
 - When asked something, answer it directly first.
 
@@ -19,7 +19,7 @@ state of the work against it.
 ```bash
 uv python install 3.12          # Python 3.13+ isn't supported (TensorFlow)
 uv sync
-uv run pytest -q                # ~190 tests, ~2.5 min on 12 cores
+uv run pytest -q                # ~230 tests, ~3.5 min on the 4-core VPS
 uv run sdc drive --cars 1       # the window (needs a display)
 uv run sdc train NAME --settings FILE.json
 ```
@@ -42,52 +42,66 @@ experiments so they don't mix with the user's own runs.
 | 10: hardening | done: per-car physics, `randomise` (mass, grip, power, steering, LiDAR noise, delays); hardware run config |
 | 11: ROS | later |
 
-## Current work: stable DDQN training
+## Current work: training the drifter
 
-**Decided.** DDQN defaults are now lr 1e-4, `reward_scale` 10 and `average_decay` 0.999
-(settings schema 2; older runs migrate to scale 1 and no averaging, so they resume as they
-learned). Rescored over 128 episodes at 400k transitions, 3 seeds each:
+The goal (the user's words): a professional drifter, fast and hungry for points, that uses
+drifting as a racing technique. Everything the plan needs is built; what remains is training.
 
-| config | final policy (laps) | mean | best policy mean |
-|---|---|---|---|
-| lr 1e-4, no scaling (earlier runs) | 1.1-1.6 | ~1.4 | |
-| scale 10 | 2.16, 3.04, 2.37 | 2.52 | 2.78 |
-| scale 30 | 3.07, 2.82, 2.03 | 2.64 | 2.78 |
-| **scale 10 + average 0.999** | 2.55, 2.98, 3.19 | **2.91** | 2.94 |
+**Runs on the VPS** (`SDC_DATA_DIR=~/Self-Driving-Car/sdc-data-py312`, logs in `logs/`):
 
-- Re-evaluating one policy with other start seeds moves it by about +-0.2 laps, so these gaps
-  are real. x30 is no better than x10 (within seed spread).
-- Averaging gives the best final policy and the best worst seed (2.55), and in two seeds of
-  three the final policy was also the best one. It does **not** remove mid-run dips in the
-  16-episode evaluations (one seed went 3.61 -> 2.19 -> 1.65 -> 3.25), so `best.keras`, chosen by
-  evaluation, is still the policy to use.
-- Runs from this round (Python 3.12, VPS) are in `experiments/stability` (`scale10`, `scale30`,
-  `avg10`); `rescore.py` uses the averaged weights when a checkpoint has them.
+| run | what | settings |
+|---|---|---|
+| `ddqn_2m` | DDQN, grip physics, 2M transitions | `experiments/stability/ddqn_2m.json` (on the phase-3 branch) |
+| `sac_drift` | SAC, drift physics, progress 1 + speed 0.25 + drift 1, 2M | `experiments/drift/sac_drift.json` |
+| `sac_general` | SAC generalist curriculum, 3M | `experiments/generalist/sac_general.json` |
+| `sac_drift_v2` | SAC drift on the calibrated physics, low-grip patches, 2M | `experiments/drift/sac_drift_v2.json` |
 
-**Why it still churns.** DDQN acts by argmax over 30 values; every update moves all of them a
-little, so near-ties flip (policy churn, Schaul et al. 2022). With drift off, the 15 handbrake
-actions mostly duplicate braking, which makes near-ties common. One wrong action is a crash
-that ends the episode, so small changes show up as big swings in laps. More tuning of DDQN has
-little left to give; SAC (continuous actions, no argmax) is the planned main driver anyway.
+**Results so far** (eval laps, 16 drives on 4 held-out tracks):
 
-**Speed.** Before learning starts a run collects ~3,500 transitions/s; with learning it's
-~240/s on the VPS (3 runs at once). An update of batch 256 costs ~15 ms of real maths on one
-ARM core, not call overhead: running a step's updates in one graph call (now the default) gave
-~15%, and XLA nothing. A GPU should therefore give roughly 8-10x until the CPU simulation is
-the limit. Beyond that needs the simulation on the GPU too (JAX), a design decision for Phase 6.
+- `ddqn_2m` finished: best 3.57 at 1.4M, then churn (1.52 at 1.8M, 2.88 at 2M). Use the
+  best checkpoint, not the last.
+- `sac_drift`: 3.32 at 200k, 3.48-3.49 from 500k, no crashes since 200k.
+- `sac_general`: 3.42 at 100k, ~3.1-3.2 since while the curriculum mixes drift in.
+- A drift specialist can't drive grip physics (0.17 laps), which is what the generalist is for.
+
+**Physics changed under the first three runs.** After they started, the motor was found to
+top out near 4.8 m/s of the rated 8 (rolling plus air drag ate the curve); PR 27 calibrates it
+so full throttle reaches `max_speed`. They were trained, and score, at the old speed. Also
+added since: front/rear drive split (`drive_front`), LiDAR sweep distortion (`lidar.sweep`, on
+in the hardware run), wheelspin on the rear encoder. `sac_drift_v2` is the first run on all of
+it; compare it with `sac_drift` by eval speed as well as laps.
+
+**Watching them.** `sdc runs` lists runs; `sdc replay sac_drift` plays the best evaluation, and
+the Library panel (6) steps through training. `sdc view sac_drift` drives with the run's own
+car, physics and weights. `python experiments/generalist/style.py <run folder>` drives one
+policy under five styles.
+
+**DDQN, for the record.** Defaults are lr 1e-4, `reward_scale` 10 and `average_decay` 0.999
+(rescored at 400k over 128 episodes: 2.91 laps mean over 3 seeds, against ~1.4 before). It
+still churns: argmax over 30 near-duplicate actions flips between updates, and one wrong
+action is a crash. SAC has no argmax and is the main driver from Phase 6 on.
+
+**Speed.** An update of batch 256 costs ~15 ms on one ARM core: real maths, not overhead
+(fused multi-step updates gave ~15%, XLA nothing). SAC does three networks per update, so it
+runs at ~150-280 transitions/s here depending on what else runs. A GPU should give roughly
+8-10x on updates; beyond that the simulation has to move to the GPU too (JAX). The user's call
+(the night of 2026-12-02): only consider the JAX rewrite if training needs much more than ~2M
+transitions; Phase 8 (cloud) is skipped until then.
 
 **Next steps**
 
-1. Optional, cheap: drop the handbrake actions while drift is off (30 -> 15) and compare.
-2. Try a Kaggle/Colab GPU run with the current code to confirm the update speed-up.
-3. Phase 6 (drift physics + SAC), the user's call; decide there whether SAC and the
-   simulation are written in JAX.
+1. Read the results of `sac_drift` and `sac_general`; replay them (`sdc replay`).
+2. If the drifter plateaus: raise the drift weight, or add a tuned `drift_reward.cap`; style.py
+   shows whether the policy responds to the weights.
+3. `experiments/hardening/sac_hardware.json` (hardware profile + randomisation) hasn't been
+   run yet; it needs a free core.
+4. Car profile randomisation for the generalist: the physics now takes per-car parameters
+   (Phase 10), so `Curriculum.episode` could draw them too.
 
 ## Branches
 
-- `main`: everything merged and green.
-- `phase-3/stable-training`: reward scaling, averaged policy, one-call updates, the new
-  defaults and the experiment settings. Ready to merge.
+- `main`: everything merged and green (Phases 6, 7, 9 and 10 merged on 2026-12-02).
+- `phase-3/stable-training`: merged; `ddqn_2m` was started from it.
 - `phase-3/stability`: soft target updates. Kept as a record only.
 
 ## Things that bite
@@ -101,6 +115,11 @@ the limit. Beyond that needs the simulation on the GPU too (JAX), a design decis
 - **Two physics models.** `drift: false` is the kinematic grip model; `drift: true` the
   dynamic bicycle (`step_drift`), which blends into the grip model below ~blend speed and in
   reverse, so parking and slow turns behave the same in both.
+- **Per-car settings.** Each car has its own reward weights, drift mode, physics row,
+  LiDAR noise and delays (`env.car_*`), drawn at its reset by `env.sampler` (generalist) and
+  `settings.randomise` (Phase 10). The trainer refreshes the context after resets.
+- **Evaluation drives are recorded** to `episodes/<n>.npz` (about 0.5 MB each); the Library
+  panel and `sdc replay` read them.
 - **SAC is chosen per run** (`"algorithm": "sac"`, settings under `"sac"`); the default is
   still DDQN. `agents/policy.load_player` tells a saved policy's kind from its output size.
 - **pyglet:** draw-group orders are shared across a batch, so panel backgrounds use negative
@@ -117,6 +136,6 @@ the limit. Beyond that needs the simulation on the GPU too (JAX), a design decis
 - Driving should feel like a game: chase camera (V), gradual steering, no reset when idle.
   Honest take given to them: it's grip physics on a 0.9 m RC-scale car, so it's not like a
   racing game until Phase 6 adds sliding.
-- Kaggle GPU doesn't speed this up: the time goes to the CPU simulation, and the network is
-  tiny. The Oracle VPS (4 ARM cores, 23 GB) is slower per run than the user's 12-core PC, but
+- Earlier note, since corrected: a GPU does help (updates are compute-bound, see Speed above),
+  but this CPU box is always on and free. The Oracle VPS (4 ARM cores, 23 GB) is slower per run than the user's 12-core PC, but
   it's always on: use it for long, unattended runs.
