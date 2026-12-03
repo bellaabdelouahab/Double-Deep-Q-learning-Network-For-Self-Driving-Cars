@@ -185,17 +185,18 @@ def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
         )
     )
     keep = lambda k: np.full((k, 5), np.nan)  # noqa: E731 - the weights they were stored with
-    agent.update(keep, 4)  # compile
-    updates, start = 0, time.perf_counter()
-    while (elapsed := time.perf_counter() - start) < seconds:
-        agent.update(keep, 4)
-        updates += 4
     device = "GPU" if tf.config.list_physical_devices("GPU") else "CPU"
-    per_transition = agent.settings.replay_ratio
-    print(
-        f"SAC updates on the {device}: {updates / elapsed:,.0f}/s, enough for "
-        f"{updates / elapsed / per_transition:,.0f} transitions/s of training"
-    )
+    # the trainer asks for a few steps per env step; a bigger chunk shows the call overhead
+    for steps in (4, 32):
+        agent.update(keep, steps)  # compile
+        updates, start = 0, time.perf_counter()
+        while (elapsed := time.perf_counter() - start) < seconds:
+            agent.update(keep, steps)
+            updates += steps
+        print(
+            f"SAC updates on the {device}, {steps} per call: {updates / elapsed:,.0f}/s, enough "
+            f"for {updates / elapsed / agent.settings.replay_ratio:,.0f} transitions/s of training"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
