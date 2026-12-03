@@ -108,9 +108,9 @@ tracks):
   best 7.54 / 7.72 laps over 2 seeds, 32 eval drives.
 - Reference: ideal laps with the real motor curve ~8.23 on the eval tracks; a pro driver is
   90-95% of that (7.4-7.8).
-- Recipes: `experiments/jax/race_gpu.json`, `comfort_gpu.json`.
+- Recipe: `experiments/jax/race_gpu.json` (race + comfort, the default: mean best 7.99 laps over 3 seeds, best 8.21 ≈ the ideal 8.23); `race_disturbed.json` adds disturbances.
 
-**Kaggle.** `sdc cloud experiments/jax/race_gpu.json experiments/jax/comfort_gpu.json --run race_base --run comfort_a --kaggle --wait`
+**Kaggle.** `sdc cloud experiments/jax/race_gpu.json experiments/jax/race_disturbed.json --run race --run disturbed --kaggle --wait`
 pushes a hash-pinned worker as a Kaggle script, one run per GPU, live logs prefixed by run
 name, `--seconds` as a safety stop with checkpoint, `--no-deps` install in ~10 s. It refuses
 to push while that kernel is queued or running (never stack versions; the account allows 2

@@ -450,7 +450,7 @@ As built: `sdc cloud <settings file> [--run name] [--commit ref]` prints the not
 `sdc cloud <settings files...> --kaggle` pushes the worker as a Kaggle script and runs one settings file per GPU (two T4s). Example:
 
 ```
-sdc cloud experiments/jax/race_gpu.json experiments/jax/comfort_gpu.json --run race_base --run comfort_a --kaggle --wait
+sdc cloud experiments/jax/race_gpu.json experiments/jax/race_disturbed.json --run race --run disturbed --kaggle --wait
 ```
 
 - The script is the same hash-pinned worker (10.4), started with `--no-deps`: Kaggle's image (Python 3.13, JAX and TensorFlow preinstalled) only needs `sdc` itself, about 10 s.
@@ -542,7 +542,7 @@ Findings (Kaggle, 10-minute runs, ~2.5M transitions, 4 evaluation tracks):
 - Race with lr 3e-4 decaying to 3e-5 held 0 crashes from ~1.3M transitions on: best 7.54 and 7.72 laps over 2 seeds, with 32 evaluation drives.
 - For scale: ideal laps with the real motor curve are about 8.23 on these tracks, and a pro driver gets 90-95% of that (7.4-7.8). The race recipe is in that range.
 
-Recipes: `experiments/jax/race_gpu.json` and `experiments/jax/comfort_gpu.json` (race plus the comfort terms).
+Recipe: `experiments/jax/race_gpu.json`, race pay plus the comfort terms (jerk 0.3, g_force 2.0). Over 3 seeds comfort beat race pay alone: best laps 8.06 / 7.69 / 8.21 (mean 7.99) against 7.84 / 7.54 / 7.72 (mean 7.70), with about 40% less control jerk. Smooth inputs keep the car settled, so it carries more speed; the g felt stays the same. `race_disturbed.json` adds the mid-run disturbances.
 
 ## 11. Episode library
 

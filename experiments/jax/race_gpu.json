@@ -44,7 +44,9 @@
       "speed": 0.5,
       "time": 0.05,
       "crash": 10.0,
-      "drift": 0.0
+      "drift": 0.0,
+      "jerk": 0.3,
+      "g_force": 2.0
     },
     "drift_reward": {
       "schema": 1,
