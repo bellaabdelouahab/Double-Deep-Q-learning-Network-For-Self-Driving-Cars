@@ -68,6 +68,20 @@ class Throttle:
 
 
 @dataclass(frozen=True)
+class JaxSettings(Settings):
+    """Training on the GPU from end to end (src/sdc/jax), SAC only."""
+
+    SCHEMA: ClassVar[int] = 1
+
+    cars: int = 1024
+    steps_per_call: int = 16  # env steps compiled into one call, followed by their updates
+
+    def validate(self) -> None:
+        if self.cars < 1 or self.steps_per_call < 1:
+            raise SettingsError("jax: cars and steps_per_call must be positive")
+
+
+@dataclass(frozen=True)
 class TrainSettings(Settings):
     SCHEMA: ClassVar[int] = 1
 
@@ -94,6 +108,8 @@ class TrainSettings(Settings):
     track_files: tuple[str, ...] = ()
     # ddqn: 30 discrete actions; sac: continuous controls, the main driver from Phase 6 on
     algorithm: Literal["ddqn", "sac"] = "ddqn"
+    # set: train on the GPU with the JAX simulator and SAC (pip install sdc[jax])
+    jax: JaxSettings | None = None
     env: EnvSettings = field(default_factory=EnvSettings)
     agent: DDQNSettings = field(default_factory=DDQNSettings)
     sac: SACSettings = field(default_factory=SACSettings)

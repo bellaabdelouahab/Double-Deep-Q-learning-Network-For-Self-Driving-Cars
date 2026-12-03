@@ -1,0 +1,108 @@
+"""The JAX simulator against the NumPy reference, and a JAX run from start to best.keras."""
+
+import json
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = pytest.importorskip("jax.numpy")
+
+from sdc.jax.sac import SAC, keras_weights  # noqa: E402
+from sdc.jax.sim import Cars, JaxEnv  # noqa: E402
+from sdc.sim.car import Car  # noqa: E402
+from sdc.sim.env import BatchedEnv, EnvSettings  # noqa: E402
+from sdc.sim.lidar import LidarSettings  # noqa: E402
+from sdc.sim.surface import SurfaceSettings  # noqa: E402
+from sdc.sim.track_gen import TrackPool  # noqa: E402
+
+STATE = ("x", "y", "yaw", "vx", "vy", "yaw_rate", "steer", "drive", "slip_f", "slip_r", "wheel")
+
+
+def as_cars(ref: BatchedEnv) -> Cars:
+    st = ref.state
+    return Cars(
+        *(jnp.asarray(getattr(st, f), jnp.float32) for f in STATE),
+        track=jnp.zeros(ref.n, jnp.int32),
+        segment=jnp.asarray(ref.segment, jnp.int32),
+        s=jnp.asarray(ref.s, jnp.float32),
+        lateral=jnp.asarray(ref.lateral, jnp.float32),
+        direction=jnp.asarray(ref.direction, jnp.float32),
+        travelled=jnp.asarray(ref.travelled, jnp.float32),
+        best=jnp.asarray(ref.best, jnp.float32),
+        stall_time=jnp.asarray(ref.stall_time, jnp.float32),
+        steps=jnp.asarray(ref.steps, jnp.int32),
+        scan=jnp.asarray(ref.scan, jnp.float32),
+        controls=jnp.asarray(ref.last_controls, jnp.float32),
+    )
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_steps_like_the_numpy_env(drift: bool) -> None:
+    s = EnvSettings(
+        cars=8,
+        drift=drift,
+        lidar=LidarSettings(noise=0.0),
+        surface=SurfaceSettings(patches_per_10m=0.5 if drift else 0.0),
+    )
+    track = TrackPool(2, seed=3).tracks[1]
+    car = Car.builtin("drifter" if drift else "red")
+    ref = BatchedEnv(car, track, s, seed=1)
+    ref.reset(track=track)
+    env = JaxEnv(car, [track], s, 8)
+    step = jax.jit(env.step)
+    rng = np.random.default_rng(0)
+    ended = 0
+    for k in range(150):  # one step at a time from the reference's state
+        a = np.column_stack(
+            [rng.uniform(-1, 1, 8), rng.uniform(-0.3, 1, 8), (rng.random(8) < 0.1) * 1.0]
+        )
+        cars, out = step(as_cars(ref), jnp.asarray(a, jnp.float32), jax.random.key(k))
+        r = ref.step(a)
+        assert (np.asarray(out.end) == r.end).all()
+        live = ~(r.terminated | r.truncated)
+        ended += int((~live).sum())
+        for name in ("x", "y", "vx", "vy", "yaw_rate"):
+            got = np.asarray(getattr(cars, name))[live]
+            assert got == pytest.approx(getattr(ref.state, name)[live], abs=2e-3), name
+        assert np.asarray(out.obs)[live] == pytest.approx(r.obs[live], abs=2e-3)
+        assert np.asarray(out.terms) == pytest.approx(r.terms, abs=2e-3)
+    assert ended > 0  # the comparison covered crashes too
+
+
+def test_actor_exports_to_keras() -> None:
+    from sdc.agents.sac import SAC as Player  # noqa: N811
+    from sdc.agents.sac import SACSettings
+
+    agent = SAC(50, SACSettings())
+    st = agent.init(jax.random.key(0))
+    player = Player(40, 10)
+    player.actor.set_weights(keras_weights(st.actor))
+    x = np.random.default_rng(0).standard_normal((5, 50)).astype(np.float32)
+    keras = player.act(x[:, :40], x[:, 40:], deterministic=True)
+    assert keras == pytest.approx(np.asarray(SAC.deterministic(st.actor, x)), abs=1e-5)
+
+
+def test_trains_and_saves_a_policy(tmp_path) -> None:
+    from sdc.jax.train import JaxTrainer
+    from sdc.training.trainer import TrainSettings
+
+    with open("experiments/jax/drift_gpu.json") as f:
+        s = TrainSettings.from_dict(json.load(f))
+    s = s.replace(
+        transitions=3_000,
+        train_tracks=2,
+        eval_tracks=1,
+        eval_cars=1,
+        eval_every=1_500,
+        checkpoint_every=1_500,
+        log_every=1_000,
+        eval_seconds=2.0,
+        jax=s.jax.replace(cars=16, steps_per_call=4),
+        sac=s.sac.replace(batch_size=64, replay_size=4_000, learning_starts=500),
+    )
+    JaxTrainer(tmp_path / "run", s).run()
+    assert (tmp_path / "run" / "best.keras").exists()
+    assert len((tmp_path / "run" / "eval.csv").read_text().splitlines()) == 3
+    again = JaxTrainer(tmp_path / "run")  # resumes from the checkpoint
+    assert again.transitions >= 3_000

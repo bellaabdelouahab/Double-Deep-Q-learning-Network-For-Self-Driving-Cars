@@ -60,6 +60,18 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
         settings = TrainSettings.load(settings_file) if settings_file else TrainSettings()
         if transitions:
             settings = settings.replace(transitions=transitions)
+    chosen = settings or TrainSettings.load(folder / "settings.json")
+    if chosen.jax is not None:
+        from sdc.jax.train import JaxTrainer
+
+        jax_trainer = JaxTrainer(folder, settings)
+        print(f"training {run} in {folder} with JAX on {jax_device()}")
+        try:
+            jax_trainer.run()
+        except KeyboardInterrupt:
+            jax_trainer.checkpoint()
+            print(f"stopped at {jax_trainer.transitions:,} transitions, checkpoint saved")
+        return
     trainer = Trainer(folder, settings)
     if transitions and transitions != trainer.settings.transitions:
         print(f"run {run} already exists, continuing to its {trainer.settings.transitions:,}")
@@ -69,6 +81,12 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
     except KeyboardInterrupt:
         trainer.checkpoint()
         print(f"stopped at {trainer.transitions:,} transitions, checkpoint saved")
+
+
+def jax_device() -> str:
+    import jax
+
+    return str(jax.devices()[0].platform).upper()
 
 
 def run_settings(run: str | None) -> TrainSettings | None:
