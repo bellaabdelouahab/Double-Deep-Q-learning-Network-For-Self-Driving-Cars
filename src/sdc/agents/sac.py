@@ -17,7 +17,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
@@ -26,16 +26,22 @@ import numpy as np
 import tensorflow as tf
 
 from sdc.agents.base import Transitions, WeightSampler, relabel
-from sdc.settings import Settings, SettingsError
+from sdc.settings import Migrations, Settings, SettingsError
 from sdc.sim import rewards
 
 CONTROLS = 3  # steer, throttle, handbrake
 LOG_STD_MIN, LOG_STD_MAX = -5.0, 2.0
 
 
+def _half_handbrake(values: dict[str, Any]) -> dict[str, Any]:
+    # schema 1 put a neutral actor output at half handbrake; runs trained so keep it
+    return {"handbrake_rest": "half", **values}
+
+
 @dataclass(frozen=True)
 class SACSettings(Settings):
-    SCHEMA: ClassVar[int] = 1
+    SCHEMA: ClassVar[int] = 2
+    MIGRATIONS: ClassVar[Migrations] = {1: _half_handbrake}
 
     gamma: float = 0.995
     learning_rate: float = 3e-4
@@ -43,6 +49,9 @@ class SACSettings(Settings):
     replay_size: int = 1_000_000
     learning_starts: int = 10_000  # transitions of random driving before the first update
     replay_ratio: float = 0.25  # gradient updates per transition
+    # where the handbrake sits for a neutral actor output: "off" (the lower half of its range
+    # is off) or "half", schema 1's mapping, which made every policy fight a half-pulled brake
+    handbrake_rest: Literal["off", "half"] = "off"
     tau: float = 0.005  # how fast the target critics follow
     # rewards are ~0.015 per step of good driving; scaled up they stand out from the
     # entropy bonus and the critics' noise (the same problem DDQN had)
@@ -62,16 +71,18 @@ class SACSettings(Settings):
             raise SettingsError("reward_scale and initial_alpha must be positive")
 
 
-def to_env(action: np.ndarray) -> np.ndarray:
-    """Squashed actions in [-1, 1] to env controls: the handbrake is pulled above 0."""
+def to_env(action: np.ndarray, rest: str = "off") -> np.ndarray:
+    """Squashed actions in [-1, 1] to env controls; the handbrake goes to [0, 1]."""
     out = np.array(action, dtype=np.float64, copy=True)
-    out[:, 2] = (out[:, 2] + 1) / 2
+    out[:, 2] = np.maximum(out[:, 2], 0) if rest == "off" else (out[:, 2] + 1) / 2
     return out
 
 
-def from_env(controls: np.ndarray) -> np.ndarray:
+def from_env(controls: np.ndarray, rest: str = "off") -> np.ndarray:
+    """Env controls back to squashed actions; an unpulled handbrake goes to -1."""
     out = np.array(controls, dtype=np.float32, copy=True)
-    out[:, 2] = np.where(out[:, 2] > 0.5, 1.0, -1.0)
+    pulled = out[:, 2] > 0
+    out[:, 2] = np.where(pulled, out[:, 2] if rest == "off" else 2 * out[:, 2] - 1, -1.0)
     return out
 
 
@@ -191,7 +202,7 @@ class SAC:
         return (self._mean(x) if deterministic else self._sample(x)).numpy()
 
     def env_actions(self, action: np.ndarray) -> np.ndarray:
-        return to_env(action)
+        return to_env(action, self.settings.handbrake_rest)
 
     # --- learning ---
 
@@ -203,7 +214,9 @@ class SAC:
         """Recorded drives (stored as discrete action indices) into replay as controls."""
         from sdc.sim.env import DISCRETE_ACTIONS
 
-        controls = from_env(DISCRETE_ACTIONS[np.asarray(batch.action, dtype=np.int64)])
+        controls = from_env(
+            DISCRETE_ACTIONS[np.asarray(batch.action, dtype=np.int64)], self.settings.handbrake_rest
+        )
         self.replay.add(
             Transitions(
                 batch.obs, batch.context, controls, batch.terms, batch.next_obs, batch.terminated

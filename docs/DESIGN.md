@@ -399,7 +399,7 @@ Each algorithm is a single readable file containing its settings, network, repla
 
 **`sac.py`: Soft Actor-Critic (Haarnoja et al., 2018)**
 - Continuous steering, throttle and handbrake, twin critics, automatic entropy tuning.
-- One-step targets (no n-step), soft target updates (tau 0.005), `reward_scale` 10 for the same reason as DDQN. Actions are tanh-squashed to [-1, 1]; the handbrake maps to [0, 1]. Recorded demos (discrete indices) go into replay as their controls.
+- One-step targets (no n-step), soft target updates (tau 0.005), `reward_scale` 10 for the same reason as DDQN. Actions are tanh-squashed to [-1, 1]; the handbrake is the positive half (`handbrake_rest` "off"), so a neutral output leaves it off. Schema-1 runs mapped [-1, 1] to [0, 1], which put a neutral output at half handbrake once the handbrake became proportional; they keep that mapping. Recorded demos (discrete indices) go into replay as their controls.
 - Role: the main driver for drift as a skill and for the generalist model.
 
 ### 9.6 Checking our agents
