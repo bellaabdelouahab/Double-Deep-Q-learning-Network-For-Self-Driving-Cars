@@ -32,6 +32,19 @@ def sdf_at(sdf: np.ndarray, ox: float, oy: float, res: float, x: float, y: float
 
 
 @njit(cache=True)
+def world_at(
+    sdf: np.ndarray, ox: float, oy: float, res: float, discs: np.ndarray, x: float, y: float
+) -> float:
+    """`sdf_at` with obstacles: `discs` rows of x, y, radius, each a wall of its own."""
+    d = sdf_at(sdf, ox, oy, res, x, y)
+    for k in range(discs.shape[0]):
+        e = math.hypot(x - discs[k, 0], y - discs[k, 1]) - discs[k, 2]
+        if e < d:
+            d = e
+    return d
+
+
+@njit(cache=True)
 def min_distance(
     sdf: np.ndarray,
     ox: float,
@@ -42,6 +55,7 @@ def min_distance(
     y: np.ndarray,
     yaw: np.ndarray,
     radius: float,
+    discs: np.ndarray,
 ) -> np.ndarray:
     """Smallest wall distance over each car's outline samples (car frame).
 
@@ -51,7 +65,7 @@ def min_distance(
     n = x.shape[0]
     out = np.empty(n)
     for i in range(n):
-        centre = sdf_at(sdf, ox, oy, res, x[i], y[i])
+        centre = world_at(sdf, ox, oy, res, discs, x[i], y[i])
         if centre > 2 * radius:
             out[i] = centre - radius
             continue
@@ -60,7 +74,7 @@ def min_distance(
         for k in range(samples.shape[0]):
             px = x[i] + c * samples[k, 0] - s * samples[k, 1]
             py = y[i] + s * samples[k, 0] + c * samples[k, 1]
-            d = sdf_at(sdf, ox, oy, res, px, py)
+            d = world_at(sdf, ox, oy, res, discs, px, py)
             if d < best:
                 best = d
         out[i] = best

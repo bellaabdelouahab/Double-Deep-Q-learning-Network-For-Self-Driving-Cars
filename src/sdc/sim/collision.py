@@ -10,6 +10,8 @@ from sdc.sim.field import min_distance
 from sdc.sim.physics import CarState
 from sdc.sim.track import Track
 
+NO_DISCS = np.zeros((0, 3))  # no obstacles
+
 
 def outline_samples(footprint: Array, spacing: float) -> Array:
     """Points along the outline's edges, at most `spacing` apart, in the car frame."""
@@ -30,18 +32,21 @@ def outline_world(samples: Array, state: CarState) -> Array:
     return np.stack([x, y], axis=-1)
 
 
-def clearance(track: Track, samples: Array, state: CarState) -> Array:
+def clearance(track: Track, samples: Array, state: CarState, discs: Array = NO_DISCS) -> Array:
     """Distance from each car's outline to the nearest wall, negative when overlapping.
 
     Exact near walls; far from them it's a lower bound, which is all a crash check needs.
+    `discs` (k, 3) are obstacles: x, y, radius.
     """
     ox, oy = track.origin
     radius = float(np.max(np.linalg.norm(samples, axis=1)))
     return min_distance(
-        track.sdf, ox, oy, track.resolution, samples, state.x, state.y, state.yaw, radius
+        track.sdf, ox, oy, track.resolution, samples, state.x, state.y, state.yaw, radius, discs
     )
 
 
-def crashed(track: Track, samples: Array, state: CarState, margin: float = 0.0) -> np.ndarray:
-    """True for every car whose outline touches a wall (closer than `margin`)."""
-    return np.asarray(clearance(track, samples, state) <= margin)
+def crashed(
+    track: Track, samples: Array, state: CarState, margin: float = 0.0, discs: Array = NO_DISCS
+) -> np.ndarray:
+    """True for every car whose outline touches a wall or obstacle (closer than `margin`)."""
+    return np.asarray(clearance(track, samples, state, discs) <= margin)

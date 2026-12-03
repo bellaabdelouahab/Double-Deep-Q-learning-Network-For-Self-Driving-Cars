@@ -1,5 +1,6 @@
 """Drop obstacles a policy never trained with onto its evaluation tracks, with and without
-the safety layer: python obstacles.py <run folder> [obstacles per track] [seconds].
+the safety layer: python obstacles.py <run folder> [obstacles per track] [seconds] [speed].
+With a speed (m/s) they walk about and turn back at random.
 
 Each drive starts from the track's start line, the obstacles kept clear of it; every
 layout is new to the policy."""
@@ -29,18 +30,21 @@ def drive(agent, env, safety):
         if safety is not None:
             controls, brake = guard(env, controls, safety)
             braked += int(brake[0])
+        before = abs(env.state.vx[0])  # the car resets once its episode ends
         out = env.step(controls)
         steps += 1
         if out.terminated[0] or out.truncated[0]:
             hit = out.end[0] in (End.CRASH, End.SPIN)  # stopping short (a stall) is no crash
+            # hit while still moving: the car's fault; standing, something walked into it
+            at_fault = hit and before > 0.2
             stopped = out.end[0] == End.STALL
             laps = out.episode_progress[0] / env.track.length
             speed = out.episode_progress[0] / (steps * env.agent_dt)
-            return laps, hit, stopped, speed, braked / steps
+            return laps, hit, at_fault, stopped, speed, braked / steps
         obs = out.obs
 
 
-def main(folder: Path, count: int, seconds: float) -> None:
+def main(folder: Path, count: int, seconds: float, speed: float) -> None:
     s = TrainSettings.from_dict(json.loads((folder / "settings.json").read_text()))
     car = Car.builtin(s.car)
     tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
@@ -54,17 +58,23 @@ def main(folder: Path, count: int, seconds: float) -> None:
         ("clean + safety", 0, SafetySettings()),
         (f"{count} obstacles", count, None),
         (f"{count} obstacles + safety", count, SafetySettings()),
+        (f"{count} + safety for walkers", count, SafetySettings(walkers=speed)),
     ):
         rows = []
         per_10m = n * 10 / np.mean([t.length for t in tracks])
-        laid = env_s.replace(obstacles=ObstacleSettings(per_10m=per_10m, every_seconds=1e9))
+        laid = env_s.replace(
+            obstacles=ObstacleSettings(
+                per_10m=per_10m, every_seconds=1e9, speed=(speed / 2, speed), turn_seconds=2.0
+            )
+        )
         for t, track in enumerate(tracks):
             for layout in range(LAYOUTS if n else 1):
                 env = BatchedEnv(car, track, laid, seed=100 * t + layout)
                 rows.append(drive(agent, env, safety))
-        laps, hit, stopped, speed, braked = np.mean(rows, axis=0)
+        laps, hit, at_fault, stopped, speed, braked = np.mean(rows, axis=0)
         print(
-            f"{name:>22}: laps {laps:5.2f}  hit {hit:4.0%}  stopped {stopped:4.0%}  "
+            f"{name:>22}: laps {laps:5.2f}  hit {hit:4.0%} (moving {at_fault:4.0%})  "
+            f"stopped {stopped:4.0%}  "
             f"speed {speed:4.2f}  "
             f"safety braking {braked:4.1%}  ({len(rows)} drives)",
             flush=True,
@@ -72,7 +82,10 @@ def main(folder: Path, count: int, seconds: float) -> None:
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
+    args = sys.argv[1:] + [None] * 3
     main(
-        Path(args[0]), int(args[1]) if len(args) > 1 else 6, float(args[2]) if len(args) > 2 else 60
+        Path(args[0]),
+        int(args[1] or 6),
+        float(args[2] or 60),
+        float(args[3] or 0.0),  # walking speed, m/s
     )

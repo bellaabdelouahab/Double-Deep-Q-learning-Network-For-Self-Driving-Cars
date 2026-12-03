@@ -1,3 +1,5 @@
+import itertools
+
 import numpy as np
 import pytest
 
@@ -5,7 +7,7 @@ from sdc.settings import SettingsError
 from sdc.sim.car import Car
 from sdc.sim.env import BatchedEnv, EnvSettings
 from sdc.sim.lidar import LidarSettings
-from sdc.sim.obstacles import ObstacleSettings, with_obstacles
+from sdc.sim.obstacles import ObstacleSettings, lay_obstacles
 from sdc.sim.safety import SafetySettings, clearance, guard
 from sdc.sim.track import Track, TrackSpec
 from sdc.sim.track_gen import TrackPool
@@ -31,12 +33,20 @@ def lane_env(x, speed):
 def test_obstacles_are_walls_the_track_never_had():
     track = TrackPool(1, seed=3).tracks[0]
     start = track.pose_at(0.0)
-    rocky = with_obstacles(
+    discs = lay_obstacles(
         track, 6, (0.25, 0.25), np.random.default_rng(0), np.array([[start.x, start.y]])
     )
-    assert track.free.sum() - rocky.free.sum() > 6 * 50  # six discs of ~78 cells
-    assert (rocky.sdf <= track.sdf + 1e-9).all() and track.sdf is not rocky.sdf
-    assert rocky.distance(np.array([[start.x, start.y]]))[0] > 0.3  # kept clear
+    assert discs.shape == (6, 3)
+    assert (np.hypot(discs[:, 0] - start.x, discs[:, 1] - start.y) >= 4.0).all()
+    assert (track.distance(discs[:, :2]) > 0).all()  # on the track, not in a wall
+    env = BatchedEnv(Car.builtin(), track, EnvSettings(cars=1, random_start=False), seed=0)
+    env.reset()
+    car = env.state.subset(np.ones(1, bool))
+    ahead = [car.x[0] + 1.5 * np.cos(car.yaw[0]), car.y[0] + 1.5 * np.sin(car.yaw[0]), 0.3]
+    nose = len(env.lidar.angles) // 2  # the two middle beams look straight ahead
+    clear = env.lidar.scan(track, car)[0, nose - 1 : nose + 1]
+    blocked = env.lidar.scan(track, car, discs=np.array([ahead]))[0, nose - 1 : nose + 1]
+    assert (blocked < 1.5).all() and (blocked < clear).all()
 
 
 def test_training_meets_new_layouts_and_never_starts_on_one():
@@ -45,11 +55,28 @@ def test_training_meets_new_layouts_and_never_starts_on_one():
         Car.builtin(), TrackPool(1, seed=3).tracks[0], EnvSettings(cars=8, obstacles=o), seed=0
     )
     env.reset()
-    first = env.track.sdf
-    assert (env.track.distance(np.column_stack([env.state.x, env.state.y])) > 0.3).all()
+    first = env.discs.copy()
+    near = np.hypot(env.state.x[:, None] - first[:, 0], env.state.y[:, None] - first[:, 1])
+    assert len(first) > 0 and near.min() >= 4.0
     for _ in range(20):  # one second at 20 Hz
         env.step(np.zeros((8, 3)))
-    assert env.track.sdf is not first and env.bare_track.free.sum() > env.track.free.sum()
+    assert env.discs.shape == first.shape and not np.allclose(env.discs, first)
+
+
+def test_obstacles_walk_about_and_turn_back():
+    o = ObstacleSettings(per_10m=1.0, every_seconds=1e9, speed=(1.0, 1.0), turn_seconds=0.5)
+    track = TrackPool(1, seed=3).tracks[0]
+    env = BatchedEnv(Car.builtin(), track, EnvSettings(cars=2, obstacles=o), seed=0)
+    env.reset()
+    start, headings = env.discs.copy(), [env.disc_velocity.copy()]
+    for _ in range(60):  # three seconds
+        env.step(np.zeros((2, 3)))
+        headings.append(env.disc_velocity.copy())
+    moved = np.hypot(*(env.discs[:, :2] - start[:, :2]).T)
+    assert (moved > 0).all() and (moved <= 3.0 + 1e-9).all()  # never faster than they walk
+    assert (track.distance(env.discs[:, :2]) > 0).all()  # still on the track
+    turned = [np.mean(np.sum(a * b, axis=1) < 0) for a, b in itertools.pairwise(headings)]
+    assert max(turned) > 0  # some turned back the way they came
 
 
 def test_the_guard_brakes_only_when_it_could_not_stop_otherwise():
