@@ -73,11 +73,27 @@ class Batch(NamedTuple):
 
 
 class SAC:
-    def __init__(self, inputs: int, settings: SACSettings) -> None:
+    def __init__(
+        self,
+        inputs: int,
+        settings: SACSettings,
+        final_learning_rate: float | None = None,
+        decay_updates: int = 0,
+    ) -> None:
+        """With `final_learning_rate`, the rate falls on a cosine to it over `decay_updates`
+        (each optimiser counts its own steps, so resuming carries on along the curve)."""
         self.s = settings
         self.inputs = inputs
         clip = optax.clip_by_global_norm(settings.grad_clip)
-        self.opt = optax.chain(clip, optax.adam(settings.learning_rate))
+        lr: float | optax.Schedule = settings.learning_rate
+        if final_learning_rate is not None and decay_updates > 0:
+            lr = optax.cosine_decay_schedule(
+                settings.learning_rate,
+                decay_updates,
+                alpha=final_learning_rate / settings.learning_rate,
+            )
+        self.learning_rate = lr
+        self.opt = optax.chain(clip, optax.adam(lr))
         self.target_entropy = -float(CONTROLS)
 
     def init(self, key: jax.Array) -> State:

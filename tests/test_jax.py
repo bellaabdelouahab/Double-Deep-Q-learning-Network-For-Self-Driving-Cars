@@ -106,3 +106,15 @@ def test_trains_and_saves_a_policy(tmp_path) -> None:
     assert len((tmp_path / "run" / "eval.csv").read_text().splitlines()) == 3
     again = JaxTrainer(tmp_path / "run")  # resumes from the checkpoint
     assert again.transitions >= 3_000
+
+
+def test_learning_rate_decays_to_final() -> None:
+    from sdc.agents.sac import SACSettings
+
+    s = SACSettings(learning_rate=1e-3, hidden=(8,))
+    lr = SAC(4, s, final_learning_rate=1e-4, decay_updates=10).learning_rate
+    assert callable(lr)
+    assert float(lr(0)) == pytest.approx(1e-3)
+    assert 1e-4 < float(lr(5)) < 1e-3
+    assert float(lr(10)) == pytest.approx(1e-4) and float(lr(50)) == pytest.approx(1e-4)
+    assert SAC(4, s).learning_rate == 1e-3

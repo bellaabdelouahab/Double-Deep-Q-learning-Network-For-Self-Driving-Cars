@@ -75,10 +75,16 @@ class JaxSettings(Settings):
 
     cars: int = 1024
     steps_per_call: int = 16  # env steps compiled into one call, followed by their updates
+    # the learning rate at the end of the run, reached on a cosine from sac.learning_rate;
+    # None keeps it constant. Late in long runs a high rate keeps pushing speed up and
+    # crashes follow, so it settles what was learnt instead
+    final_learning_rate: float | None = None
 
     def validate(self) -> None:
         if self.cars < 1 or self.steps_per_call < 1:
             raise SettingsError("jax: cars and steps_per_call must be positive")
+        if self.final_learning_rate is not None and self.final_learning_rate <= 0:
+            raise SettingsError("jax: final_learning_rate must be positive")
 
 
 @dataclass(frozen=True)

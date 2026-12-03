@@ -71,7 +71,8 @@ class JaxTrainer:
         tracks = TrackPool(s.train_tracks, seed=s.seed, settings=s.tracks, extra=drawn).tracks
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         self.env = env = JaxEnv(self.car, tracks, s.env, jx.cars)
-        self.sac = SAC(env.obs_size + env.context_size, s.sac)
+        decay = round(max(s.transitions - s.sac.learning_starts, 0) * s.sac.replay_ratio)
+        self.sac = SAC(env.obs_size + env.context_size, s.sac, jx.final_learning_rate, decay)
         # plays the exported actor in evaluations, and saves it as best.keras; on the CPU,
         # so TensorFlow doesn't take the GPU memory JAX has reserved
         import tensorflow as tf
