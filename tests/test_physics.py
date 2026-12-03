@@ -352,3 +352,12 @@ def test_the_rear_encoder_sees_wheelspin_on_low_grip():
         for _ in range(60):
             step_drift(st, Controls(np.zeros(1), np.ones(1), np.zeros(1)), packed, 0.005)
         assert (st.wheel[0] > 1.2 * st.vx[0]) == spins
+
+
+def test_rear_brake_bias_swings_the_car_round():
+    p = Car.builtin().params()
+    yaw = {}
+    for bias in (0.8, 0.2):
+        rows = corner(dataclasses.replace(p, brake_front=bias), 0.3, -1.0, 0.0, 40, settle=0.4)
+        yaw[bias] = rows[-1, 1]
+    assert yaw[0.2] > 3 * yaw[0.8]  # front-biased brakes push wide, rear-biased ones rotate
