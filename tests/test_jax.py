@@ -8,7 +8,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from sdc.jax.sac import SAC, keras_weights  # noqa: E402
+from sdc.jax.agents.sac import SAC, keras_weights  # noqa: E402
 from sdc.jax.sim import Cars, JaxEnv  # noqa: E402
 from sdc.sim.car import Car  # noqa: E402
 from sdc.sim.env import BatchedEnv, EnvSettings  # noqa: E402
@@ -84,7 +84,7 @@ def test_actor_exports_to_keras() -> None:
 
 
 def test_trains_and_saves_a_policy(tmp_path) -> None:
-    from sdc.jax.train import JaxTrainer
+    from sdc.jax.training.trainer import JaxTrainer
     from sdc.training.trainer import TrainSettings
 
     with open("experiments/jax/drift_gpu.json") as f:

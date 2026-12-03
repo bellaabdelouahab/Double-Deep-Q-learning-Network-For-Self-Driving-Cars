@@ -30,8 +30,8 @@ from sdc.sim.track_gen import TrackPool
 from sdc.training.library import EvalRecorder
 from sdc.training.trainer import TrainSettings, evaluate, track_file
 
-from .sac import SAC, Batch, keras_weights
-from .sim import JaxEnv
+from sdc.jax.agents.sac import SAC, Batch, keras_weights
+from sdc.jax.sim import JaxEnv
 
 log = logging.getLogger(__name__)
 

@@ -62,7 +62,7 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
             settings = settings.replace(transitions=transitions)
     chosen = settings or TrainSettings.load(folder / "settings.json")
     if chosen.jax is not None:
-        from sdc.jax.train import JaxTrainer
+        from sdc.jax.training.trainer import JaxTrainer
 
         jax_trainer = JaxTrainer(folder, settings)
         print(f"training {run} in {folder} with JAX on {jax_device()}")
