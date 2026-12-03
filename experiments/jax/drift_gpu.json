@@ -6,7 +6,7 @@
  "train_tracks": 32,
  "eval_tracks": 4,
  "eval_cars": 4,
- "eval_every": 500000,
+ "eval_every": 250000,
  "checkpoint_every": 1000000,
  "log_every": 100000,
  "keep_replay": false,
@@ -81,8 +81,9 @@
  "algorithm": "sac",
  "sac": {
   "schema": 2,
-  "batch_size": 2048,
-  "replay_ratio": 0.03125,
+  "batch_size": 1024,
+  "replay_ratio": 0.0625,
+  "learning_rate": 0.0006,
   "learning_starts": 100000
  },
  "eval_seconds": 120.0,
