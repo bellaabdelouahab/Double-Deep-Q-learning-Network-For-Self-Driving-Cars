@@ -59,6 +59,12 @@ def test_the_guard_brakes_only_when_it_could_not_stop_otherwise():
     controls, brake = guard(near, np.tile([0.0, 1.0, 1.0], (2, 1)), SafetySettings())
     assert brake.tolist() == [True, False]  # 6 m/s needs ~3.6 m, 1 m/s half a metre
     assert controls[0].tolist() == [0.0, -1.0, 0.0] and controls[1].tolist() == [0.0, 1.0, 1.0]
+    parked = lane_env(np.array([29.4, 29.4]), np.array([0.0, 0.0]))  # nose ~0.15 m short
+    held, blocked = guard(parked, np.array([[0.0, 1.0, 0.0], [0.0, -0.5, 0.0]]), SafetySettings())
+    assert blocked.all() and held[:, 1].tolist() == [
+        0.0,
+        -0.5,
+    ]  # no creeping on; backing off is fine
     far = lane_env(np.array([5.0, 5.0]), np.array([6.0, 6.0]))
     assert not guard(far, np.zeros((2, 3)), SafetySettings())[1].any()
     with pytest.raises(SettingsError):
