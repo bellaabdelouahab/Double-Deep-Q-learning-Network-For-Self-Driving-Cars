@@ -42,10 +42,10 @@ def test_family_builds_valid_tracks_quickly(name):
     assert len(lengths) > SEEDS // 2  # instances differ
 
 
-def test_three_point_turn_is_too_narrow_to_turn_in_one_go():
+def test_narrow_lane_uturn_is_too_narrow_to_turn_in_one_go():
     # the drifter on full lock sweeps ~1.07 m at its outer front corner
     for seed in range(SEEDS):
-        sc = FAMILIES["three_point_turn"].build(np.random.default_rng(seed))
+        sc = FAMILIES["narrow_lane_uturn"].build(np.random.default_rng(seed))
         line = np.array(sc.track.centerline)
         w = np.array(sc.track.width)
         k = np.abs(curvature(line, closed=True))

@@ -425,11 +425,11 @@ def acute_junction(rng: np.random.Generator) -> Scenario:
 
 
 @corner(
-    "scandinavian_flick",
+    "gravel_pendulum_hairpin",
     skills=("drift",),
     note="Gravel hairpin taken with a Scandinavian flick: feint away, then swing the tail in",
 )
-def scandinavian_flick(rng: np.random.Generator) -> Scenario:
+def gravel_pendulum_hairpin(rng: np.random.Generator) -> Scenario:
     def draw(rng: np.random.Generator) -> Scenario:
         t = side(rng)
         w = u(rng, 1.8, 2.4)
@@ -632,11 +632,11 @@ def city_blocks(rng: np.random.Generator) -> Scenario:
 
 
 @corner(
-    "three_point_turn",
+    "narrow_lane_uturn",
     skills=("reverse", "precision", "drift"),
     note="U-turn on a lane narrower than the turning circle: a three-point turn or handbrake spin",
 )
-def three_point_turn(rng: np.random.Generator) -> Scenario:
+def narrow_lane_uturn(rng: np.random.Generator) -> Scenario:
     # the drifter sweeps ~1.07 m at its outer front corner on full lock; the end of this lane
     # is at most ~1.0 m (w + 0.1) from the turn's centre: no way round forwards in one go
     def draw(rng: np.random.Generator) -> Scenario:
@@ -673,11 +673,11 @@ def narrow_alley_turn(rng: np.random.Generator) -> Scenario:
 
 
 @corner(
-    "moose_test",
+    "double_lane_change",
     skills=("speed", "precision"),
     note="Moose test (ISO 3888 double lane change): swerve a lane over at speed and back again",
 )
-def moose_test(rng: np.random.Generator) -> Scenario:
+def double_lane_change(rng: np.random.Generator) -> Scenario:
     def draw(rng: np.random.Generator) -> Scenario:
         t = side(rng)
         a = u(rng, 25, 35)
