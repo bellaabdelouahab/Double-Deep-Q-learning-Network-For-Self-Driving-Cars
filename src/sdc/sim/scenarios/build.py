@@ -147,6 +147,10 @@ class Path:
                     last = str(e)
         raise BuildError(f"no return leg fits: {last}")
 
+    def finish(self, track_id: str = "scenario") -> tuple[TrackSpec, dict[str, Mark]]:
+        """Close a path that already ends where it started (a skid pad, an oval)."""
+        return self._finish(track_id)
+
     def _finish(self, track_id: str) -> tuple[TrackSpec, dict[str, Mark]]:
         end, start = np.array(self.xy), np.array(self.points[0])
         if np.linalg.norm(end - start) > 0.3:

@@ -578,7 +578,7 @@ def ice_skid_pad(rng: np.random.Generator) -> Scenario:
     def draw(rng: np.random.Generator) -> Scenario:
         p = Path(width=u(rng, 2.4, 3.0))
         p.arc(side(rng) * 360, u(rng, 3.5, 5.5))
-        spec, _ = p._finish("scenario")  # already a loop: no return leg
+        spec, _ = p.finish()  # already a loop: no return leg
         line = _Line(spec)
         patches = paint(line, 0.0, line.length, g(rng, ICE), 1.6, step=1.0)
         return Scenario("", spec, patches, Start(direction=1, speed=(0.0, 3.0)), car="drifter")
@@ -596,7 +596,7 @@ def ice_racing_oval(rng: np.random.Generator) -> Scenario:
         turn, r, straight = side(rng), u(rng, 3, 5), u(rng, 12, 20)
         p = Path(width=u(rng, 2.6, 3.4))
         p.straight(straight).arc(turn * 180, r).straight(straight).arc(turn * 180, r)
-        spec, _ = p._finish("scenario")  # already a loop: no return leg
+        spec, _ = p.finish()  # already a loop: no return leg
         line = _Line(spec)
         patches = paint(line, 0.0, line.length, g(rng, ICE), 2.0, step=1.6)
         return Scenario("", spec, patches, Start(direction=1, speed=(0.0, 4.0)), car="drifter")

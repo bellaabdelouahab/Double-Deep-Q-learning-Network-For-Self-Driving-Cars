@@ -19,7 +19,9 @@ def gravel_hairpin(rng: np.random.Generator) -> Scenario:
         w = u(rng, 1.8, 2.4)
         p = Path(width=w)
         p.straight(u(rng, 14, 22)).mark("brake")
-        p.arc(turn * 180, u(rng, 1.3, 1.8)).mark("exit")
+        # the exit runs back beside the approach: a radius under half the width + a margin
+        # would make the walls touch
+        p.arc(turn * 180, u(rng, w / 2 + 0.2, w / 2 + 0.7)).mark("exit")
         p.straight(u(rng, 4, 8))  # out of the hairpin; `close` drives the rest of the lap
         spec, marks = p.close(rng)
         apex = np.mean([marks["brake"].xy, marks["exit"].xy], axis=0)
