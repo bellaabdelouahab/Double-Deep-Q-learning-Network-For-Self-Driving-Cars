@@ -120,3 +120,30 @@ def test_cli_lists_and_imports(run, tmp_path, monkeypatch, capsys):
     assert "400, 800" in capsys.readouterr().out
     saved = json.loads((tmp_path / "runs" / "tiny" / "settings.json").read_text())
     assert saved["keep_episodes"] is True
+
+
+def test_evaluation_drives_can_outlast_training_episodes(tmp_path, monkeypatch):
+    import sdc.training.trainer as trainer
+
+    seen = []
+    real = trainer.evaluate
+    monkeypatch.setattr(
+        trainer,
+        "evaluate",
+        lambda agent, car, tracks, env, *a: seen.append(env) or real(agent, car, tracks, env, *a),
+    )
+    settings = TrainSettings(
+        transitions=400,
+        train_tracks=1,
+        eval_tracks=1,
+        eval_cars=1,
+        eval_every=400,
+        eval_seconds=4.0,
+        keep_episodes=False,
+        env=EnvSettings(cars=2, episode_seconds=2.0),
+        agent=DDQNSettings(learning_starts=200, batch_size=32, replay_size=1000, hidden=(16,)),
+    )
+    Trainer(tmp_path / "long", settings).run()
+    assert [env.episode_seconds for env in seen] == [4.0]
+    with pytest.raises(SettingsError):
+        TrainSettings(eval_seconds=0.0).validate()

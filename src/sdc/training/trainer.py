@@ -77,6 +77,9 @@ class TrainSettings(Settings):
     eval_tracks: int = 4  # generated with a different seed, never trained on
     eval_cars: int = 4  # per evaluation track, random start points and directions
     eval_every: int = 50_000
+    # length of an evaluation drive; None = the training episodes'. Longer than those, laps
+    # measure endurance instead of hitting the ceiling of speed x episode length
+    eval_seconds: float | None = None
     checkpoint_every: int = 100_000
     log_every: int = 10_000
     keep_replay: bool = True  # include the replay buffer in checkpoints
@@ -97,6 +100,8 @@ class TrainSettings(Settings):
     def validate(self) -> None:
         if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
             raise SettingsError("transitions, eval_tracks and eval_cars must be positive")
+        if self.eval_seconds is not None and self.eval_seconds <= 0:
+            raise SettingsError("eval_seconds must be positive")
         if self.train_tracks < 0 or self.train_tracks + len(self.track_files) < 1:
             raise SettingsError("need at least one training track")
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
@@ -346,8 +351,9 @@ class Trainer:
     def _evaluate(self, stop: Callable[[], bool] = lambda: False) -> EvalResult | None:
         s = self.settings
         recorder = EvalRecorder() if s.keep_episodes else None
+        env = s.env if s.eval_seconds is None else s.env.replace(episode_seconds=s.eval_seconds)
         result = evaluate(
-            self.agent, self.car, self.eval_tracks, s.env, s.eval_cars, s.seed, stop, recorder
+            self.agent, self.car, self.eval_tracks, env, s.eval_cars, s.seed, stop, recorder
         )
         if result is None:
             return None  # stopped halfway; it runs again at the same point after a resume
