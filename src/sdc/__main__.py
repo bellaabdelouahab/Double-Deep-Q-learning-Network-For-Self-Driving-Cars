@@ -39,9 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
     bring = commands.add_parser("import", help="copy a run folder or .zip into the library")
     bring.add_argument("source")
     bring.add_argument("--name", help="run name in the library (default: the folder's)")
+    cloud = commands.add_parser("cloud", help="print the line that trains in a cloud notebook")
+    cloud.add_argument("settings", help="settings file in the repo, e.g. experiments/...json")
+    cloud.add_argument("--run", help="run name (default: the settings file's)")
+    cloud.add_argument("--commit", default="origin/main", help="pushed commit to train with")
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
+    bench.add_argument("--train", action="store_true", help="also time SAC updates (CPU/GPU)")
     return parser
 
 
@@ -107,7 +112,30 @@ def replay(run: str, at: int | None) -> int:
     return 0
 
 
-def bench(cars: int, seconds: float) -> None:
+def cloud_line(settings: str, run: str | None, commit: str) -> str:
+    """The notebook line for training `settings` at `commit`, pinned by the worker's hash."""
+    import hashlib
+    import subprocess
+    from pathlib import Path
+
+    from sdc.cloud.worker import REPO
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+    sha = git("rev-parse", commit).decode().strip()
+    worker = git("show", f"{sha}:src/sdc/cloud/worker.py")
+    git("cat-file", "-e", f"{sha}:{settings}")  # the worker fetches it from there
+    digest = hashlib.sha256(worker).hexdigest()
+    url = f"https://raw.githubusercontent.com/{REPO}/{sha}/src/sdc/cloud/worker.py"
+    name = run or Path(settings).stem
+    return (
+        f"!curl -sL {url} -o worker.py && python worker.py --commit {sha} --sha256 {digest} "
+        f"--settings {settings} --run {name}"
+    )
+
+
+def bench(cars: int, seconds: float, train: bool = False) -> None:
     import time
 
     import numpy as np
@@ -128,6 +156,45 @@ def bench(cars: int, seconds: float) -> None:
         steps += 1
     print(
         f"{cars} cars: {steps * cars / elapsed:,.0f} transitions/s ({steps / elapsed:,.0f} steps/s)"
+    )
+    if train:
+        bench_updates(env.obs_size, env.context_size, seconds)
+
+
+def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
+    """Gradient updates per second at the default batch, on whatever device TF picks."""
+    import time
+
+    import numpy as np
+    import tensorflow as tf
+
+    from sdc.agents.base import Transitions
+    from sdc.agents.sac import SAC, SACSettings
+
+    agent = SAC(obs_size, context_size, SACSettings(replay_size=10_000))
+    rng = np.random.default_rng(0)
+    n = 10_000
+
+    def rand(*shape: int) -> np.ndarray:
+        return rng.standard_normal((n, *shape)).astype(np.float32)
+
+    stop = np.zeros(n, bool)
+    agent.add(
+        Transitions(
+            rand(obs_size), rand(context_size), rand(3), rand(5), rand(obs_size), stop, stop
+        )
+    )
+    keep = lambda k: np.full((k, 5), np.nan)  # noqa: E731 - the weights they were stored with
+    agent.update(keep, 4)  # compile
+    updates, start = 0, time.perf_counter()
+    while (elapsed := time.perf_counter() - start) < seconds:
+        agent.update(keep, 4)
+        updates += 4
+    device = "GPU" if tf.config.list_physical_devices("GPU") else "CPU"
+    per_transition = agent.settings.replay_ratio
+    print(
+        f"SAC updates on the {device}: {updates / elapsed:,.0f}/s, enough for "
+        f"{updates / elapsed / per_transition:,.0f} transitions/s of training"
     )
 
 
@@ -184,8 +251,16 @@ def main(argv: list[str] | None = None) -> int:
             print(e)
             return 1
         print(f"imported {info.name}: {info.summary()}")
+    elif args.command == "cloud":
+        import subprocess
+
+        try:
+            print(cloud_line(args.settings, args.run, args.commit))
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            print("needs a git checkout with the commit pushed and the settings file in it")
+            return 1
     elif args.command == "bench":
-        bench(args.cars, args.seconds)
+        bench(args.cars, args.seconds, args.train)
     elif args.command in (None, "info"):
         print(f"sdc {__version__}")
         print(f"data folder: {data_dir()}")

@@ -435,6 +435,8 @@ For a network this small and a simulator that runs on the CPU, a cloud GPU is **
 
 This already gives the full library experience: watch best, watch progress, replay. No live connection is needed.
 
+As built: `sdc cloud <settings file> [--run name] [--commit ref]` prints the notebook line for a pushed commit (the worker's hash taken from that commit). `src/sdc/cloud/worker.py` checks its hash and the Python version, installs `sdc` at the commit, fetches the settings file from the repo at that commit, trains into `<output>/sdc-data`, and zips the run to `<output>/<run>.zip` for `sdc import`. Running the line again resumes the run. `--bench` first prints `sdc bench --train`: simulator transitions/s and SAC updates/s on the device TensorFlow picked. On this VPS (one ARM core per run): 8,500 simulator transitions/s against updates enough for ~120 transitions/s of training. The network updates are the bottleneck by about 70x, so a GPU pays off before the simulator needs to move to JAX.
+
 ### 10.3 Step B: live
 
 The same worker, with a connection back to the app so episodes and stats stream in as they happen, and the app can pause, resume or stop the run.
