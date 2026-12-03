@@ -37,7 +37,7 @@ experiments so they don't mix with the user's own runs.
 | 5: track editor | done; 5b (train on drawn tracks) is in the PR that added this file |
 | 6: drift physics + SAC | done: dynamic bicycle with Pacejka tyres, `algorithm: "sac"` in the trainer |
 | 7: library | done: evaluation drives recorded, Library panel, `sdc runs/replay/import` |
-| 8: cloud | skipped for now (the user's call; maybe later with JAX) |
+| 8: cloud | step A built: `sdc cloud` prints a notebook line, `cloud/worker.py` trains and zips the run for `sdc import`; steps B (live) and C (relay) not started |
 | 9: generalist | done: per-episode drift and weights, relabelling, 3-stage curriculum; car profiles still fixed |
 | 10: hardening | done: per-car physics, `randomise` (mass, grip, power, steering, LiDAR noise, delays); hardware run config |
 | 11: ROS | later |
