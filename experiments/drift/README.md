@@ -32,3 +32,7 @@ small slips a policy finds first. `style_weight3_v2` repeats the first on schema
 drift pay outweighs the crash penalty: by 300k it slides past 10° 56% of the time and crashes
 every drive. `style_crash30.json` keeps drift 3 and raises crash to 30 (time to 0.15, so
 stopping still costs more than crashing).
+
+`style_crash30`: drift 3, crash 30, time 0.15. Safe (6.95 laps in 120 s, 6% crashes at 350k)
+but timid: past 10° only 2-9% of the time. The crash penalty trades drifting for survival
+directly. `style_crash20.json` (crash 20, time 0.1) is the middle.
