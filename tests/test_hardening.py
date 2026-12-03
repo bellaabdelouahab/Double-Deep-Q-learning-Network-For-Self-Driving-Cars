@@ -112,6 +112,23 @@ def test_noise_per_car():
     assert not np.allclose(noisy[1], clean[1])
 
 
+def test_a_sweeping_lidar_sees_each_beam_from_where_the_car_was():
+    from sdc.sim.lidar import Lidar, LidarSettings
+
+    e = env(cars=1)
+    e.reset()
+    st = e.state.subset(np.ones(1, bool))
+    st.vx[:], st.vy[:], st.yaw_rate[:] = 8.0, 0.0, 0.0
+    sweep = Lidar(LidarSettings(sweep=True), e.lidar.mount).scan(e.track, st)
+    still = Lidar(LidarSettings(), e.lidar.mount)
+    assert sweep[0, -1] == pytest.approx(still.scan(e.track, st)[0, -1])  # the newest beam
+    back = st.subset(np.ones(1, bool))
+    age = 31 / 32 / 10.0
+    back.x[:] -= 8.0 * np.cos(st.yaw) * age
+    back.y[:] -= 8.0 * np.sin(st.yaw) * age
+    assert sweep[0, 0] == pytest.approx(still.scan(e.track, back)[0, 0])  # the oldest one
+
+
 def test_trains_on_the_hardware_profile_under_randomisation(tmp_path):
     settings = TrainSettings(
         algorithm="sac",
