@@ -129,6 +129,14 @@ class Pose:
     yaw: float
 
 
+def signed_distance(free: np.ndarray, res: float) -> Array:
+    """Metres from every cell to the nearest wall, negative inside walls."""
+    inside = ndimage.distance_transform_edt(free)
+    outside = ndimage.distance_transform_edt(~free)
+    # cell centres sit half a cell from the boundary
+    return np.asarray((inside - outside - 0.5 * np.sign(inside - outside)) * res)
+
+
 @dataclass
 class Track:
     spec: TrackSpec
@@ -194,10 +202,7 @@ class Track:
         else:
             self.free = fill(np.vstack([self.left_wall, self.right_wall[::-1]]))
 
-        inside = ndimage.distance_transform_edt(self.free)
-        outside = ndimage.distance_transform_edt(~self.free)
-        # cell centres sit half a cell from the boundary
-        self.sdf = (inside - outside - 0.5 * np.sign(inside - outside)) * res
+        self.sdf = signed_distance(self.free, res)
 
     def world_to_cell(self, points: Array) -> Array:
         """Fractional (col, row) of world points, with cell centres at integer + 0.5."""
