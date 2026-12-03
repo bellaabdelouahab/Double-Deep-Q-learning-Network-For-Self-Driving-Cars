@@ -67,13 +67,15 @@ def test_per_car_parameters_match_separate_cars():
         st.vx[:] = 4.0
     controls = Controls(np.array([0.8, 0.8]), np.array([1.0, 1.0]), np.zeros(2))
     one = Controls(np.array([0.8]), np.array([1.0]), np.zeros(1))
+    peak = np.zeros(2)
     for _ in range(200):
         step_drift(both, controls, np.vstack([packed, slippery]), 0.005)
         step_drift(alone[0], one, packed, 0.005)
         step_drift(alone[1], one, slippery, 0.005)
+        peak = np.maximum(peak, np.abs(both.vy))
     assert both.yaw[0] == pytest.approx(alone[0].yaw[0])
     assert both.yaw[1] == pytest.approx(alone[1].yaw[0])
-    assert abs(both.vy[1]) > abs(both.vy[0])  # less grip slides more
+    assert peak[1] > 2 * peak[0]  # less grip slides more
 
 
 def test_each_car_waits_its_own_delay():
@@ -110,6 +112,23 @@ def test_noise_per_car():
     assert not np.allclose(noisy[1], clean[1])
 
 
+def test_a_sweeping_lidar_sees_each_beam_from_where_the_car_was():
+    from sdc.sim.lidar import Lidar, LidarSettings
+
+    e = env(cars=1)
+    e.reset()
+    st = e.state.subset(np.ones(1, bool))
+    st.vx[:], st.vy[:], st.yaw_rate[:] = 8.0, 0.0, 0.0
+    sweep = Lidar(LidarSettings(sweep=True), e.lidar.mount).scan(e.track, st)
+    still = Lidar(LidarSettings(), e.lidar.mount)
+    assert sweep[0, -1] == pytest.approx(still.scan(e.track, st)[0, -1])  # the newest beam
+    back = st.subset(np.ones(1, bool))
+    age = 31 / 32 / 10.0
+    back.x[:] -= 8.0 * np.cos(st.yaw) * age
+    back.y[:] -= 8.0 * np.sin(st.yaw) * age
+    assert sweep[0, 0] == pytest.approx(still.scan(e.track, back)[0, 0])  # the oldest one
+
+
 def test_trains_on_the_hardware_profile_under_randomisation(tmp_path):
     settings = TrainSettings(
         algorithm="sac",
@@ -130,3 +149,37 @@ def test_trains_on_the_hardware_profile_under_randomisation(tmp_path):
     trainer.run()
     assert trainer.agent.updates > 0
     assert Trainer(tmp_path / "run").settings.env.randomise == WIDE
+
+
+def test_motion_sensors_can_be_noisy():
+    clean, noisy = env(cars=4), env(cars=4, motion_noise=0.05)
+    a, b = clean.reset(seed=1), noisy.reset(seed=1)
+    speed = clean.settings.lidar.beams  # the speed reading follows the LiDAR beams
+    assert (a[:, speed] == 0).all() and np.abs(b[:, speed]).max() > 0
+    with pytest.raises(SettingsError):
+        EnvSettings(motion_noise=-0.1).validate()
+
+
+def test_hardware_profile_feels_acceleration():
+    e = env(cars=1, observation="hardware", drift=True)
+    e.reset()
+    beams = e.settings.lidar.beams
+    for _ in range(20):
+        obs = e.step(np.array([[0.0, 1.0, 0.0]])).obs
+    assert e.accel[0, 0] > 1.0 and obs[0, beams + 2] == pytest.approx(e.accel[0, 0] / 10, abs=1e-4)
+    for _ in range(40):
+        e.step(np.array([[0.5, 0.3, 0.0]]))
+    st = e.state
+    assert e.accel[0, 1] == pytest.approx(st.vx[0] * st.yaw_rate[0], rel=0.2)  # in a turn
+    assert e.obs_size == beams + 7
+
+
+def test_locked_wheels_read_zero_speed():
+    e = env(cars=1, observation="hardware", drift=True, random_start=False)
+    e.reset()
+    for _ in range(15):  # about 2.8 m/s, before the first corner
+        obs = e.step(np.array([[0.0, 1.0, 0.0]])).obs
+    speed = e.settings.lidar.beams
+    assert obs[0, speed] > 0.3
+    obs = e.step(np.array([[0.0, 0.0, 1.0]])).obs  # yank the handbrake
+    assert obs[0, speed] == 0.0 and e.state.vx[0] > 1.5  # the car still slides on

@@ -225,12 +225,15 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 **Grip model (drift off): kinematic bicycle.** The tyres never slide. The rear tyre slip angle is zero by definition.
 
 **Drift model (drift on): dynamic bicycle.**
-- State: position x, y; yaw ψ; body velocities vx (forward), vy (sideways); yaw rate r; steering δ.
-- Slip angles: front `αf = δ − atan2(vy + lf·r, vx)`, rear `αr = −atan2(vy − lr·r, vx)`.
+- State: position x, y; yaw ψ; body velocities vx (forward), vy (sideways); yaw rate r; steering δ; the motor's delivered throttle; the slip angles the tyres have built up.
+- Slip angles: front `αf = δ − atan2(vy + lf·r, vx)`, rear `αr = −atan2(vy − lr·r, vx)`. The tyres reach them with a lag over `tyre.relaxation` metres rolled (relaxation length, default 5 cm), which damps sudden transients as real tyres do.
 - Lateral tyre force from a simplified Pacejka curve `F = μ·N·sin(C·atan(B·α))`. It grows with slip, peaks and then falls, which is what lets the rear break loose.
-- **Normal loads are static**, split between axles by the centre-of-gravity position. There is no load transfer in v2, so lift-off and braking oversteer are not modelled. This is a known simplification that can be added later.
-- Longitudinal force from throttle and brake. The combined force per tyre is limited to `μ·N` (friction circle), so braking or accelerating in a turn reduces grip.
-- **Handbrake, one model:** the rear wheels lock. Under the friction circle a sliding locked wheel spends its grip on longitudinal friction, so rear lateral force collapses and the rear can swing out. There is no separate grip multiplier.
+- **Load transfer:** the normal loads shift with longitudinal acceleration, `ΔN = m·a·h/L` with the centre-of-gravity height `cg_height` (default 12% of length). Braking loads the front and lightens the rear, so braking into a corner rotates the car (trail braking) and lifting off can step the rear out; power loads the rear. Sideways, the outer tyre of each axle takes load from the inner one; with tyre load sensitivity (`tyre.load_sensitivity`, friction falling with load) the pair then grips less than the axle would alone, so a tall car corners with less grip, as real ones do.
+- Longitudinal force from throttle and brake, brakes split by the current loads. The combined force per tyre is limited to `μ·N` (friction circle), so braking or accelerating in a turn reduces grip; power oversteer and front lock-up (understeer) come out of it.
+- **Handbrake, proportional:** it pulls the rear wheels back with up to `handbrake` × the rear tyres' static grip. A light pull brakes the rear and, through the friction circle, already eases its sideways grip; once the pull beats the rear grip, the wheels lock: a locked wheel spends all its grip on friction against the way it slides, so the rear swings out.
+- **Drive:** the motor follows the throttle with a first-order lag (`motor_lag`, 60 ms), on top of the servo's steering rate. Rolling drag plus air drag (`drag` × speed²). The motor curve is calibrated so that full throttle really reaches `max_speed` against both drags (before this, every car topped out near 4.8 m/s of its rated 8).
+- **Drivetrain:** `drive_front` splits the motor force between the axles (0 rear drive, 1 front drive, between for 4WD); braking stays on both. On low grip, power at the rear swings the tail out and power at the front pushes the nose wide, as on a real car.
+- **Surface:** optional low-grip patches (`surface`, dust or a wet spot) scale μ where they lie, fading out at their edge. They are drawn in the viewer but not observed, as a driver doesn't see them either.
 - **Low speed:** below a blend speed the model blends into the kinematic model, as F1TENTH's simulator does. The blend speed is chosen from the time step so the dynamic model stays stable above it (starting value 1.5 m/s at 200 Hz). A test sweeps speeds and steering to prove there is no blow-up.
 
 **Integrator:** semi-implicit (symplectic) Euler at 200 Hz. It is checked against RK4 in tests, and RK4 is a setting if accuracy problems appear.
@@ -241,7 +244,7 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 
 **Timing:** physics substeps at 200 Hz. The agent acts at 20 Hz and its controls are held in between. Both rates are settings.
 
-**Drift toggle:** "drift off" selects the grip model, and the handbrake then acts as an ordinary brake on the rear wheels. "Drift on" selects the dynamic model with the locking handbrake. The toggle is also an input to the model (section 8), so one model handles both.
+**Drift toggle:** "drift off" selects the grip model (with the same motor lag and drag), and the handbrake then acts as an ordinary proportional brake on the rear wheels. "Drift on" selects the dynamic model with the locking handbrake. The toggle is also an input to the model (section 8), so one model handles both.
 
 ## 7. Sensors, observation, actions
 
@@ -250,6 +253,7 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 - 2D, field of view 270° by default, **fixed 32 beams** (the beam count is part of the model's input shape and does not change with the car).
 - Range 10 m, Gaussian noise 1% of distance, optional beam dropout.
 - **Scan rate** is a setting (default 10 Hz, like common low-cost LiDARs). Between scans the agent sees the last scan. **Latency** (observation and action delay buffers) is also a setting from the start.
+- **Sweep** (`sweep`, on in the hardware experiment): a spinning LiDAR fires its beams one after another across the scan, so at 8 m/s the first beam of a 10 Hz scan left from 0.8 m behind the last. Each beam is traced from the pose the car had when it fired, rewound along its current motion, which bends walls the way real scans do at speed.
 - **Sphere tracing:** each beam advances by the SDF value at its current point until it is within a small tolerance of a wall or reaches the range limit. That is typically 10–30 steps instead of up to 200 cell steps, and runs in numba across beams and cars.
 - Mounted at a configurable point on the car (default: front centre).
 
@@ -260,19 +264,19 @@ All values scaled to roughly [-1, 1]. The profile is a setting stored with every
 | Group | `sim` profile | `hardware` profile |
 |---|---|---|
 | LiDAR | 32 distances ÷ range | same |
-| Motion | forward speed, sideways speed, yaw rate | wheel speed, yaw rate (IMU) |
+| Motion | forward speed, sideways speed, yaw rate | wheel speed, yaw rate and forward and sideways acceleration (IMU) |
 | Controls | current steering, last throttle/brake, last handbrake | same |
 | Track | heading error and offset from the centre line | none |
 | Context | car length, width, mass, grip, max speed, drift on/off, reward weights | same, **without grip** |
 
 - **`sim`** is the default for development. It contains values a real car can't measure directly: sideways speed needs an estimator, and map-relative values need a localiser on a known map.
-- **`hardware`** uses only what a real RC car can measure: LiDAR, an IMU and wheel speed. It's the target for the policy that eventually runs on the robot (section 16).
+- **`hardware`** uses only what a real RC car can measure: LiDAR, an IMU and wheel speed. Its speed is the rear wheel encoder's, which reads zero while the handbrake locks the wheels even as the car slides on. The accelerometer is how it can feel a slide: sideways acceleration that differs from speed × yaw rate means the slide is growing or shrinking. It's the target for the policy that eventually runs on the robot (section 16).
 
 ### 7.3 Actions
 
 One action format for every setting, so one model fits all:
 
-- **Continuous (SAC):** steering target ∈ [-1, 1], throttle/brake ∈ [-1, 1] (negative is brake, then reverse at standstill), handbrake ∈ [0, 1] (applied above 0.5).
+- **Continuous (SAC):** steering target ∈ [-1, 1], throttle/brake ∈ [-1, 1] (negative is brake, then reverse at standstill), handbrake ∈ [0, 1] (proportional).
 - **Discrete (DDQN):** 5 steering levels × 3 throttle (accelerate, coast, brake) × 2 handbrake = 30 actions. Five levels give the finer correction that holding a slide needs.
 
 With drift off, the handbrake is a rear brake (section 6.3). The format never changes.

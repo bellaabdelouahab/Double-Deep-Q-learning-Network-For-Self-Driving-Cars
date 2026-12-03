@@ -31,6 +31,11 @@ class Tyre(Settings):
     mu: float = 1.0  # friction coefficient
     b: float = 7.0  # Pacejka stiffness factor
     c: float = 1.6  # Pacejka shape factor
+    # metres rolled before a change of slip builds its full sideways force (relaxation length)
+    relaxation: float = 0.05
+    # how much a tyre's friction drops per unit of extra load over its static share; it
+    # makes load shifted to one side cost grip overall, as on real tyres
+    load_sensitivity: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -52,6 +57,11 @@ class CarProfile(Settings):
     max_reverse_speed: float = 1.5
     max_accel: float = 6.0
     max_brake: float = 9.0
+    cg_height: float | None = None  # null = 12% of length; sets how much weight shifts
+    drag: float = 0.02  # air drag, 1/m: deceleration = drag x speed²
+    motor_lag: float = 0.06  # s, how fast the motor follows the throttle
+    handbrake: float = 1.5  # full handbrake, as a multiple of the rear tyres' grip
+    drive_front: float = 0.0  # share of the drive on the front wheels: 0 rear, 0.5 4WD
     tyre: Tyre = field(default_factory=Tyre)
     footprint: list[tuple[float, float]] | None = None  # metres, car frame; null = from image
     footprint_alpha: float = 0.5  # pixels more opaque than this count as car
@@ -64,6 +74,12 @@ class CarProfile(Settings):
             raise SettingsError(f"car '{self.id}': wheelbase must be in (0, length]")
         if not 0 < self.max_steer_deg < 60:
             raise SettingsError(f"car '{self.id}': max_steer_deg must be in (0, 60)")
+        if not 0 <= self.drive_front <= 1:
+            raise SettingsError(f"car '{self.id}': drive_front must be in [0, 1]")
+        if self.drag < 0 or self.motor_lag < 0 or self.handbrake <= 0:
+            raise SettingsError(f"car '{self.id}': drag, motor_lag >= 0 and handbrake > 0")
+        if self.cg_height is not None and self.cg_height <= 0:
+            raise SettingsError(f"car '{self.id}': cg_height must be positive")
         if not 0 < self.footprint_alpha < 1:
             raise SettingsError(f"car '{self.id}': footprint_alpha must be in (0, 1)")
         if self.footprint is not None and len(self.footprint) < 3:
@@ -95,6 +111,13 @@ class CarProfile(Settings):
             mu=self.tyre.mu,
             tyre_b=self.tyre.b,
             tyre_c=self.tyre.c,
+            cg_height=self.cg_height if self.cg_height is not None else 0.12 * self.length,
+            drag=self.drag,
+            motor_lag=self.motor_lag,
+            handbrake=self.handbrake,
+            relaxation=self.tyre.relaxation,
+            load_sensitivity=self.tyre.load_sensitivity,
+            drive_front=self.drive_front,
         )
 
 
@@ -118,6 +141,13 @@ class CarParams:
     mu: float
     tyre_b: float
     tyre_c: float
+    cg_height: float = 0.1
+    drag: float = 0.0
+    motor_lag: float = 0.0
+    handbrake: float = 1.5
+    relaxation: float = 0.0
+    load_sensitivity: float = 0.0
+    drive_front: float = 0.0
 
 
 @dataclass
