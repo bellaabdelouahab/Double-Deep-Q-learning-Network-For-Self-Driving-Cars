@@ -36,6 +36,7 @@
       "noise": 0.01,
       "dropout": 0.0,
       "scan_hz": 10.0,
+      "sweep": true,
       "mount": null
     },
     "rewards": {

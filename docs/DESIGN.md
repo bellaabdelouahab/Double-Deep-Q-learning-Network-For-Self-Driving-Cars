@@ -253,6 +253,7 @@ Both models share one interface `step(state, controls, dt) -> state` and run in 
 - 2D, field of view 270° by default, **fixed 32 beams** (the beam count is part of the model's input shape and does not change with the car).
 - Range 10 m, Gaussian noise 1% of distance, optional beam dropout.
 - **Scan rate** is a setting (default 10 Hz, like common low-cost LiDARs). Between scans the agent sees the last scan. **Latency** (observation and action delay buffers) is also a setting from the start.
+- **Sweep** (`sweep`, on in the hardware experiment): a spinning LiDAR fires its beams one after another across the scan, so at 8 m/s the first beam of a 10 Hz scan left from 0.8 m behind the last. Each beam is traced from the pose the car had when it fired, rewound along its current motion, which bends walls the way real scans do at speed.
 - **Sphere tracing:** each beam advances by the SDF value at its current point until it is within a small tolerance of a wall or reaches the range limit. That is typically 10–30 steps instead of up to 200 cell steps, and runs in numba across beams and cars.
 - Mounted at a configurable point on the car (default: front centre).
 
