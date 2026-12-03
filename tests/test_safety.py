@@ -69,3 +69,32 @@ def test_the_guard_brakes_only_when_it_could_not_stop_otherwise():
     assert not guard(far, np.zeros((2, 3)), SafetySettings())[1].any()
     with pytest.raises(SettingsError):
         SafetySettings(grip_share=0.0).validate()
+
+
+def test_the_guard_brakes_as_hard_as_the_stop_needs():
+    braking = []
+    for x in (14.0, 25.0, 26.0):  # far, close, last moment, all at 6 m/s
+        env = lane_env(np.array([x, x]), np.array([6.0, 6.0]))
+        braking.append(guard(env, np.tile([0.0, 1.0, 0.0], (2, 1)), SafetySettings())[0][0, 1])
+    assert braking[0] == 1.0  # still the policy's throttle
+    assert -1.0 < braking[1] < -0.7 and braking[2] == -1.0
+
+
+def test_a_shielded_run_trains_and_resumes(tmp_path):
+    from sdc.agents.sac import SACSettings
+    from sdc.training.trainer import Trainer, TrainSettings
+
+    settings = TrainSettings(
+        algorithm="sac",
+        transitions=600,
+        train_tracks=1,
+        eval_tracks=1,
+        eval_cars=2,
+        eval_every=600,
+        keep_episodes=False,
+        safety=SafetySettings(),
+        env=EnvSettings(cars=4, episode_seconds=3.0, obstacles=ObstacleSettings(per_10m=1.0)),
+        sac=SACSettings(learning_starts=200, batch_size=32, replay_size=2000, hidden=(16,)),
+    )
+    Trainer(tmp_path / "run", settings).run()
+    assert Trainer(tmp_path / "run").settings.safety == SafetySettings()

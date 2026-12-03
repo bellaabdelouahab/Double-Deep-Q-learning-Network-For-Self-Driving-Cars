@@ -30,6 +30,7 @@ from sdc.paths import tracks_dir
 from sdc.settings import Settings, SettingsError
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
+from sdc.sim.safety import SafetySettings, guard
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackGenSettings, TrackPool
 from sdc.training.context import Curriculum, GeneralistSettings
@@ -80,6 +81,9 @@ class TrainSettings(Settings):
     # length of an evaluation drive; None = the training episodes'. Longer than those, laps
     # measure endurance instead of hitting the ceiling of speed x episode length
     eval_seconds: float | None = None
+    # the safety brake (sim/safety.py) between the policy and the car, in training and
+    # evaluation alike, so the policy learns to drive inside it; None = off
+    safety: SafetySettings | None = None
     checkpoint_every: int = 100_000
     log_every: int = 10_000
     keep_replay: bool = True  # include the replay buffer in checkpoints
@@ -146,6 +150,7 @@ def evaluate(
     seed: int,
     stop: Callable[[], bool] = lambda: False,
     recorder: EvalRecorder | None = None,
+    safety: SafetySettings | None = None,
 ) -> EvalResult | None:
     """One deterministic episode per car on every track, same starts every time.
     None if `stop()` turned true before it finished."""
@@ -162,6 +167,8 @@ def evaluate(
             if stop():
                 return None
             controls = agent.env_actions(agent.act(obs, env.context, deterministic=True))
+            if safety is not None:
+                controls = guard(env, controls, safety)[0]
             if recorder is not None:
                 recorder.record(env, controls, ~finished)
             out = env.step(controls)
@@ -267,7 +274,10 @@ class Trainer:
 
         while self.transitions < s.transitions and not stop():
             action = self.agent.act(obs, context)
-            out = self.env.step(self.agent.env_actions(action))
+            controls = self.agent.env_actions(action)
+            if s.safety is not None:
+                controls = guard(self.env, controls, s.safety)[0]
+            out = self.env.step(controls)
             speed = pace() if pace is not None else 0.0
             if self.env.track is not shown_track:
                 shown_track = self.env.track
@@ -353,7 +363,15 @@ class Trainer:
         recorder = EvalRecorder() if s.keep_episodes else None
         env = s.env if s.eval_seconds is None else s.env.replace(episode_seconds=s.eval_seconds)
         result = evaluate(
-            self.agent, self.car, self.eval_tracks, env, s.eval_cars, s.seed, stop, recorder
+            self.agent,
+            self.car,
+            self.eval_tracks,
+            env,
+            s.eval_cars,
+            s.seed,
+            stop,
+            recorder,
+            s.safety,
         )
         if result is None:
             return None  # stopped halfway; it runs again at the same point after a resume
