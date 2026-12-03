@@ -64,13 +64,15 @@ class JaxEnv:
         self.scan_every = ref.scan_every
         self.dt, self.agent_dt = ref.dt, ref.agent_dt
 
-    # --- pieces ---
+    # --- the simulator pieces, on this env's tracks and car ---
 
     def clearance(self, c: Cars) -> jax.Array:
         return collision.clearance(self.tracks, self.res, self.samples, self.radius, c)
 
     def lidar(self, c: Cars, key: jax.Array | None = None) -> jax.Array:
-        return lidar.scan(self.tracks, self.res, self.settings.lidar, self.mount, self.angles, c, key)
+        return lidar.scan(
+            self.tracks, self.res, self.settings.lidar, self.mount, self.angles, c, key
+        )
 
     def observe(self, c: Cars, key: jax.Array) -> jax.Array:
         """`BatchedEnv._observe` for the "sim" observation."""

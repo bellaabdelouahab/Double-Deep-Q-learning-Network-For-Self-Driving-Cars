@@ -22,6 +22,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from sdc.agents import sac as keras_sac
+from sdc.jax.agents.sac import SAC, Batch, keras_weights
+from sdc.jax.sim import JaxEnv
 from sdc.settings import SettingsError
 from sdc.sim.car import Car
 from sdc.sim.env import End
@@ -29,9 +31,6 @@ from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 from sdc.training.library import EvalRecorder
 from sdc.training.trainer import TrainSettings, evaluate, track_file
-
-from sdc.jax.agents.sac import SAC, Batch, keras_weights
-from sdc.jax.sim import JaxEnv
 
 log = logging.getLogger(__name__)
 
