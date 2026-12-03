@@ -28,6 +28,7 @@ from sdc.agents.ddqn import DDQN, DDQNSettings
 from sdc.agents.sac import SAC, SACSettings
 from sdc.paths import tracks_dir
 from sdc.settings import Settings, SettingsError
+from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.safety import SafetySettings, guard
@@ -152,6 +153,9 @@ class EvalResult:
     crash_rate: float
     mean_return: float
     mean_speed: float  # m/s along the track
+    # comfort: the mean g the passengers feel, and how much the controls move per second
+    mean_g: float = 0.0
+    jerk: float = 0.0
 
     def as_row(self) -> dict[str, float]:
         return {k: round(v, 4) for k, v in self.__dict__.items()}
@@ -177,10 +181,10 @@ def evaluate(
     """One deterministic episode per car on every track, same starts every time.
     None if `stop()` turned true before it finished."""
     env = BatchedEnv(car, tracks[0], settings.replace(cars=cars), seed=seed)
-    laps, crashes, returns, speeds = [], [], [], []
+    laps, crashes, returns, speeds, gs, jerks = [], [], [], [], [], []
     for k, track in enumerate(tracks):
         obs = env.reset(seed=seed + k, track=track)
-        total = np.zeros(cars)
+        total, felt, moved = np.zeros(cars), np.zeros(cars), np.zeros(cars)
         finished = np.zeros(cars, dtype=bool)
         track_laps, ends = np.zeros(cars), [""] * cars
         if recorder is not None:
@@ -195,13 +199,18 @@ def evaluate(
                 recorder.record(env, controls, ~finished)
             out = env.step(controls)
             total += np.where(finished, 0, out.reward)
+            felt += np.where(finished, 0, out.terms[:, rewards.G_FORCE])
+            moved += np.where(finished, 0, out.terms[:, rewards.JERK])
             done = (out.terminated | out.truncated) & ~finished
             for i in np.flatnonzero(done):
                 laps.append(out.episode_progress[i] / track.length)
                 track_laps[i], ends[i] = laps[-1], End(int(out.end[i])).name.lower()
                 crashes.append(out.end[i] in (End.CRASH, End.SPIN, End.STALL))
                 returns.append(total[i])
-                speeds.append(out.episode_progress[i] / (out.episode_steps[i] * env.agent_dt))
+                seconds = out.episode_steps[i] * env.agent_dt
+                speeds.append(out.episode_progress[i] / seconds)
+                gs.append(felt[i] / seconds)
+                jerks.append(moved[i] / seconds)
             finished |= done
             obs = out.obs
         if recorder is not None:
@@ -211,6 +220,8 @@ def evaluate(
         float(np.mean(crashes)),
         float(np.mean(returns)),
         float(np.mean(speeds)),
+        float(np.mean(gs)),
+        float(np.mean(jerks)),
     )
 
 
