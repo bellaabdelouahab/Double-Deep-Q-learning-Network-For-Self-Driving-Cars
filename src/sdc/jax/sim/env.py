@@ -16,14 +16,28 @@ from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.collision import outline_samples
-from sdc.sim.env import OBS_LIMIT, BatchedEnv, End, EnvSettings
+from sdc.sim.env import (
+    BRAKE_FAILURE,
+    HIDDEN,
+    NEVER,
+    OBS_LIMIT,
+    PULL,
+    SENSITIVITY,
+    BatchedEnv,
+    End,
+    EnvSettings,
+    motion_inputs,
+    onset_steps,
+)
 from sdc.sim.lidar import beam_angles
-from sdc.sim.physics import GRAVITY, drift_params, grip_params
+from sdc.sim.physics import GRAVITY, STOP_SPEED, drift_params, grip_params
 from sdc.sim.track import Track
 
 from . import collision, lidar
 from .physics import Cars, step_drift, step_grip
 from .track import pose_at, project, stack_tracks, wrap
+
+DISTURBANCE = ("disturb_at", "pull", "brake_kept", "gain", "hidden")  # `Cars` fields
 
 
 class Step(NamedTuple):
@@ -98,7 +112,67 @@ class JaxEnv:
             ],
             axis=1,
         )
-        return jnp.clip(obs, -OBS_LIMIT, OBS_LIMIT).astype(jnp.float32)
+        obs = jnp.clip(obs, -OBS_LIMIT, OBS_LIMIT).astype(jnp.float32)
+        if s.disturbances.active:  # sensor dropout
+            dark = c.hidden & (c.steps >= c.disturb_at[:, HIDDEN])[:, None]
+            obs = jnp.where(dark, 0.0, obs)
+        return obs
+
+    def disturbances(self, key: jax.Array) -> tuple[jax.Array, ...]:
+        """`BatchedEnv._draw_disturbances` for every car: `Cars`' disturbance fields."""
+        s, d, n = self.settings, self.settings.disturbances, self.n
+        if not d.active:
+            return self._undisturbed()
+        k = jax.random.split(key, 10)
+        lo, hi = onset_steps(s)
+        at = jax.random.randint(k[0], (n, 4), lo, hi + 1, jnp.int32)
+        chance = jnp.array([d.pull, d.brake_failure, d.sensitivity, d.hidden])
+        happens = jax.random.uniform(k[1], (n, 4)) < chance
+        uniform = lambda key, lo_hi, shape=(n,): jax.random.uniform(  # noqa: E731
+            key, shape, minval=lo_hi[0], maxval=lo_hi[1]
+        )
+        side = jnp.where(jax.random.bernoulli(k[3], 0.5, (n,)), 1.0, -1.0)
+        beams = s.lidar.beams
+        share = uniform(k[6], d.hidden_beams)
+        rank = jnp.argsort(jnp.argsort(jax.random.uniform(k[7], (n, beams)), axis=1), axis=1)
+        motion = jax.random.uniform(k[8], (n,)) < d.hidden_motion
+        hidden = jnp.concatenate(
+            [
+                rank < jnp.round(share * beams)[:, None],
+                jnp.repeat(motion[:, None], motion_inputs(s), axis=1),
+                jnp.zeros((n, self.obs_size - beams - motion_inputs(s)), bool),
+            ],
+            axis=1,
+        )
+        return (
+            jnp.where(happens, at, NEVER),
+            uniform(k[2], d.pull_size) * side,
+            uniform(k[4], d.brake_kept),
+            jnp.stack([uniform(k[5], d.steer_gain), uniform(k[9], d.throttle_gain)], 1),
+            hidden,
+        )
+
+    def _undisturbed(self) -> tuple[jax.Array, ...]:
+        n = self.n
+        return (
+            jnp.full((n, 4), NEVER, jnp.int32),
+            jnp.zeros(n),
+            jnp.ones(n),
+            jnp.ones((n, 2)),
+            jnp.zeros((n, self.obs_size), bool),
+        )
+
+    def _disturb(self, c: Cars, u: jax.Array) -> jax.Array:
+        """`BatchedEnv._disturb`: the controls that reach the car."""
+        on = c.steps[:, None] >= c.disturb_at
+        gain = jnp.where(on[:, SENSITIVITY, None], c.gain, 1.0)
+        pull = jnp.where(on[:, PULL], c.pull, 0.0)
+        steer = jnp.clip(u[:, 0] * gain[:, 0] + pull, -1.0, 1.0)
+        throttle = jnp.clip(u[:, 1] * gain[:, 1], -1.0, 1.0)
+        kept = jnp.where(on[:, BRAKE_FAILURE], c.brake_kept, 1.0)
+        braking = (throttle < 0) & (c.vx > STOP_SPEED)
+        throttle = jnp.where(braking, throttle * kept, throttle)
+        return jnp.stack([steer, throttle, u[:, 2] * kept], axis=1)
 
     def _place(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:
         """Fresh episodes for the masked cars: a random track, start point and direction."""
@@ -122,6 +196,8 @@ class JaxEnv:
             track=track, segment=seg, s=arc, lateral=lat, direction=direction,
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
+            # a key of its own, so the draws above stay what they were without disturbances
+            **dict(zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1)), strict=True)),
         )  # fmt: skip
         pick = lambda new, old: jnp.where(  # noqa: E731
             mask.reshape(mask.shape + (1,) * (old.ndim - 1)), new, old
@@ -138,6 +214,7 @@ class JaxEnv:
             segment=jnp.zeros(n, jnp.int32), s=zero, lateral=zero, direction=jnp.ones(n),
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros((n, beams)), controls=jnp.zeros((n, 3)),
+            **dict(zip(DISTURBANCE, self._undisturbed(), strict=True)),
         )  # fmt: skip
         k1, k2, k3 = jax.random.split(key, 3)
         c = self._place(blank, jnp.ones(n, bool), k1)
@@ -154,13 +231,15 @@ class JaxEnv:
             dist = jnp.hypot(c.x[:, None] - found[..., 0], c.y[:, None] - found[..., 1])
             inside = jnp.clip(1 - dist / found[..., 2], 0.0, 1.0)
             mu = self.drift[5] * jnp.min(1 - inside * (1 - found[..., 3]), axis=1)
+        # what reaches the wheels; the policy (and the jerk term) see what it chose
+        w = self._disturb(c, u) if s.disturbances.active else u
 
         def substep(_: int, carry: tuple[Cars, jax.Array]) -> tuple[Cars, jax.Array]:
             c, crash = carry
             if s.drift:
-                c = step_drift(c, u, self.drift, mu, self.dt)
+                c = step_drift(c, w, self.drift, mu, self.dt)
             else:
-                c = step_grip(c, u, self.grip, self.dt)
+                c = step_grip(c, w, self.grip, self.dt)
             hit = self.clearance(c) <= 0
             c = c._replace(
                 vx=jnp.where(hit, 0.0, c.vx),

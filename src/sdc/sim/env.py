@@ -23,6 +23,7 @@ from sdc.sim.collision import clearance, outline_samples
 from sdc.sim.lidar import Lidar, LidarSettings
 from sdc.sim.obstacles import ObstacleSettings, headings, lay_obstacles, walk
 from sdc.sim.physics import (
+    STOP_SPEED,
     CarState,
     Controls,
     drift_params,
@@ -49,6 +50,17 @@ DISCRETE_ACTIONS = np.array(
 
 # draws reward weights (k, 5) and drift on/off (k,) for k cars starting an episode
 ContextSampler = Callable[[np.random.Generator, int], tuple[Array, Array]]
+
+
+def onset_steps(s: EnvSettings) -> tuple[int, int]:
+    """First and last agent step a disturbance can set in at; never the episode's first."""
+    lo, hi = s.disturbances.start
+    return max(1, round(lo * s.max_steps)), max(1, round(hi * s.max_steps))
+
+
+def motion_inputs(s: EnvSettings) -> int:
+    """How many motion readings follow the LiDAR in the observation."""
+    return 3 if s.observation == "sim" else 4
 
 
 class End(IntEnum):
@@ -95,6 +107,62 @@ class RandomiseSettings(Settings):
         return self != RandomiseSettings()
 
 
+PULL, BRAKE_FAILURE, SENSITIVITY, HIDDEN = range(4)  # columns of `BatchedEnv.disturb_at`
+NEVER = np.iinfo(np.int32).max  # onset step of a disturbance that doesn't happen
+
+
+@dataclass(frozen=True)
+class DisturbanceSettings(Settings):
+    """Faults that set in mid-episode and last to its end, so a policy has to notice that the
+    car changed and adapt. Each kind happens in an episode with its own probability, from a
+    random step in `start` (fractions of the episode). Nothing about them is in the
+    observation or the context: the policy has to infer them from how the car responds.
+    """
+
+    SCHEMA: ClassVar[int] = 1
+
+    start: tuple[float, float] = (0.1, 0.7)  # onset, as a fraction of episode_seconds
+    # the steering is off-centre: this much is added to it, to one side or the other
+    pull: float = 0.0
+    pull_size: tuple[float, float] = (0.05, 0.25)
+    # the brakes fade: braking (negative throttle while rolling forward, and the handbrake)
+    # keeps only this fraction of its force
+    brake_failure: float = 0.0
+    brake_kept: tuple[float, float] = (0.2, 0.6)
+    # the steering and throttle respond more or less than they should: factors on each
+    sensitivity: float = 0.0
+    steer_gain: tuple[float, float] = (0.6, 1.5)
+    throttle_gain: tuple[float, float] = (0.6, 1.5)
+    # sensor dropout: inputs read zero. The motion readings (speed, sideways speed, yaw rate,
+    # and the accelerometer in the hardware observation) go with probability `hidden_motion`,
+    # and a random share of the LiDAR beams in `hidden_beams`
+    hidden: float = 0.0
+    hidden_motion: float = 0.5
+    hidden_beams: tuple[float, float] = (0.1, 0.5)
+
+    def validate(self) -> None:
+        if not 0 <= self.start[0] <= self.start[1] <= 1:
+            raise SettingsError("disturbances.start must be 0 <= low <= high <= 1")
+        for name in ("pull", "brake_failure", "sensitivity", "hidden", "hidden_motion"):
+            if not 0 <= getattr(self, name) <= 1:
+                raise SettingsError(f"disturbances.{name} is a probability, 0..1")
+        ranges = {
+            "pull_size": (0.0, 1.0),
+            "brake_kept": (0.0, 1.0),
+            "steer_gain": (0.0, math.inf),
+            "throttle_gain": (0.0, math.inf),
+            "hidden_beams": (0.0, 1.0),
+        }
+        for name, (low, high) in ranges.items():
+            lo, hi = getattr(self, name)
+            if not low <= lo <= hi <= high:
+                raise SettingsError(f"disturbances.{name} must be {low} <= low <= high <= {high}")
+
+    @property
+    def active(self) -> bool:
+        return max(self.pull, self.brake_failure, self.sensitivity, self.hidden) > 0
+
+
 @dataclass(frozen=True)
 class EnvSettings(Settings):
     SCHEMA: ClassVar[int] = 1
@@ -122,6 +190,7 @@ class EnvSettings(Settings):
     randomise: RandomiseSettings = field(default_factory=RandomiseSettings)
     surface: SurfaceSettings = field(default_factory=SurfaceSettings)
     obstacles: ObstacleSettings = field(default_factory=ObstacleSettings)
+    disturbances: DisturbanceSettings = field(default_factory=DisturbanceSettings)
 
     def validate(self) -> None:
         if self.cars < 1:
@@ -158,7 +227,7 @@ class Step:
 class BatchedEnv:
     discs: Array = np.zeros((0, 3))  # obstacles: x, y, radius (sim/obstacles.py)
     disc_velocity: Array = np.zeros((0, 2))
-    last_controls: Array  # the controls applied last step, (cars, 3)
+    last_controls: Array  # (cars, 3) the actions applied last step
 
     def __init__(
         self,
@@ -253,6 +322,8 @@ class BatchedEnv:
         applied = self._delayed(self._actions, self.action_delays)
         controls = Controls(applied[:, 0].copy(), applied[:, 1].copy(), np.zeros(n))
         controls.handbrake[:] = applied[:, 2]  # proportional: a hard pull locks the rear
+        if s.disturbances.active:  # what reaches the wheels; the policy sees what it chose
+            self._disturb(controls)
 
         walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng)
         crash = np.zeros(n, dtype=bool)
@@ -380,6 +451,14 @@ class BatchedEnv:
         self.imu_bias: Array = np.zeros((n, 3))  # yaw rate, ax, ay
         self.action_delays: np.ndarray = np.full(n, s.action_delay)
         self.observation_delays: np.ndarray = np.full(n, s.observation_delay)
+        # disturbances (DisturbanceSettings): the step each kind sets in at (NEVER if it doesn't
+        # this episode; columns PULL, BRAKE_FAILURE, SENSITIVITY, HIDDEN) and what it does:
+        # steering bias, braking force kept, steering and throttle gains, inputs that read 0
+        self.disturb_at: np.ndarray = np.full((n, 4), NEVER, dtype=np.int64)
+        self.pull: Array = np.zeros(n)
+        self.brake_kept: Array = np.ones(n)
+        self.gain: Array = np.ones((n, 2))
+        self.hidden: np.ndarray = np.zeros((n, self.obs_size), dtype=bool)
         r = s.randomise
         size = s.action_delay + r.extra_action_delay + 1
         self._actions: deque[Array] = deque([np.zeros((n, 3)) for _ in range(size)], size)
@@ -419,6 +498,8 @@ class BatchedEnv:
             self.car_weights[mask], self.car_drift[mask] = self.sampler(self.rng, k)
         if s.randomise.active:
             self._randomise(mask, k)
+        if s.disturbances.active:
+            self._draw_disturbances(mask, k)
         seg, arc, lat = track.project_many(
             self.state.x[mask], self.state.y[mask], self.segment[mask]
         )
@@ -482,6 +563,9 @@ class BatchedEnv:
                 (self.lateral * self.direction / half_width)[:, None],
             ]
         obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
+        if s.disturbances.active:  # sensor dropout
+            dark = self.hidden & (self.steps >= self.disturb_at[:, HIDDEN])[:, None]
+            obs[dark] = 0.0
         if rows is None:
             self._obs.append(obs)
         return obs
@@ -520,6 +604,38 @@ class BatchedEnv:
         self.observation_delays[mask] = s.observation_delay + rng.integers(
             0, r.extra_observation_delay + 1, k
         )
+
+    def _draw_disturbances(self, mask: np.ndarray, k: int) -> None:
+        """Which disturbances the masked cars' new episodes get, when, and how bad."""
+        s, d, rng = self.settings, self.settings.disturbances, self.rng
+        lo, hi = onset_steps(s)
+        at = rng.integers(lo, hi + 1, (k, 4))
+        happens = rng.random((k, 4)) < [d.pull, d.brake_failure, d.sensitivity, d.hidden]
+        self.disturb_at[mask] = np.where(happens, at, NEVER)
+        self.pull[mask] = rng.uniform(*d.pull_size, k) * rng.choice([-1.0, 1.0], k)
+        self.brake_kept[mask] = rng.uniform(*d.brake_kept, k)
+        self.gain[mask] = np.column_stack(
+            [rng.uniform(*d.steer_gain, k), rng.uniform(*d.throttle_gain, k)]
+        )
+        beams = s.lidar.beams
+        share = rng.uniform(*d.hidden_beams, k)
+        rank = rng.random((k, beams)).argsort(axis=1).argsort(axis=1)  # a random order
+        hidden = np.zeros((k, self.obs_size), dtype=bool)
+        hidden[:, :beams] = rank < np.round(share * beams)[:, None]
+        hidden[:, beams : beams + motion_inputs(s)] = (rng.random(k) < d.hidden_motion)[:, None]
+        self.hidden[mask] = hidden
+
+    def _disturb(self, c: Controls) -> None:
+        """Apply the cars' active disturbances to the controls, in place."""
+        on = self.steps[:, None] >= self.disturb_at
+        gain = np.where(on[:, SENSITIVITY, None], self.gain, 1.0)
+        pull = np.where(on[:, PULL], self.pull, 0.0)
+        c.steer[:] = np.clip(c.steer * gain[:, 0] + pull, -1, 1)
+        c.throttle[:] = np.clip(c.throttle * gain[:, 1], -1, 1)
+        kept = np.where(on[:, BRAKE_FAILURE], self.brake_kept, 1.0)
+        braking = (c.throttle < 0) & (self.state.vx > STOP_SPEED)
+        c.throttle[:] = np.where(braking, c.throttle * kept, c.throttle)
+        c.handbrake[:] = c.handbrake * kept
 
     def _make_car_context(self) -> Array:
         """The car's part of the context; drift on/off and the reward weights follow it."""

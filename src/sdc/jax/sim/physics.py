@@ -37,6 +37,12 @@ class Cars(NamedTuple):
     steps: jax.Array  # int
     scan: jax.Array  # (cars, beams)
     controls: jax.Array  # (cars, 3) last applied
+    # disturbances, as `BatchedEnv`'s arrays of the same names
+    disturb_at: jax.Array  # (cars, 4) int, the step each kind sets in at
+    pull: jax.Array
+    brake_kept: jax.Array
+    gain: jax.Array  # (cars, 2) steering, throttle
+    hidden: jax.Array  # (cars, obs_size) bool
 
 
 def _free_speed(top: jax.Array, max_accel: jax.Array, drag: jax.Array) -> jax.Array:

@@ -11,7 +11,17 @@ jnp = pytest.importorskip("jax.numpy")
 from sdc.jax.agents.sac import SAC, keras_weights  # noqa: E402
 from sdc.jax.sim import Cars, JaxEnv  # noqa: E402
 from sdc.sim.car import Car  # noqa: E402
-from sdc.sim.env import BatchedEnv, EnvSettings  # noqa: E402
+from sdc.sim.env import (  # noqa: E402
+    BRAKE_FAILURE,
+    HIDDEN,
+    NEVER,
+    PULL,
+    SENSITIVITY,
+    BatchedEnv,
+    DisturbanceSettings,
+    EnvSettings,
+    onset_steps,
+)
 from sdc.sim.lidar import LidarSettings  # noqa: E402
 from sdc.sim.surface import SurfaceSettings  # noqa: E402
 from sdc.sim.track_gen import TrackPool  # noqa: E402
@@ -34,21 +44,50 @@ def as_cars(ref: BatchedEnv) -> Cars:
         steps=jnp.asarray(ref.steps, jnp.int32),
         scan=jnp.asarray(ref.scan, jnp.float32),
         controls=jnp.asarray(ref.last_controls, jnp.float32),
+        disturb_at=jnp.asarray(ref.disturb_at, jnp.int32),
+        pull=jnp.asarray(ref.pull, jnp.float32),
+        brake_kept=jnp.asarray(ref.brake_kept, jnp.float32),
+        gain=jnp.asarray(ref.gain, jnp.float32),
+        hidden=jnp.asarray(ref.hidden),
     )
 
 
-@pytest.mark.parametrize("drift", [False, True])
-def test_steps_like_the_numpy_env(drift: bool) -> None:
+DISTURBED = DisturbanceSettings(
+    start=(0.0, 0.05), pull=0.5, brake_failure=0.5, sensitivity=0.5, hidden=0.5
+)
+
+
+def fix_disturbances(ref: BatchedEnv) -> None:
+    """A fixed draw: two cars with each kind, from steps 0 to 21; later episodes draw their own."""
+    ref.disturb_at[:] = NEVER
+    for i, kind in enumerate((PULL, BRAKE_FAILURE, SENSITIVITY, HIDDEN)):
+        ref.disturb_at[2 * i : 2 * i + 2, kind] = [0, 7 * i]
+    ref.pull[:] = [0.3, -0.2] * 4
+    ref.brake_kept[:] = 0.3
+    ref.gain[:] = [[0.6, 1.4], [1.5, 0.7]] * 4
+    beams = ref.settings.lidar.beams
+    ref.hidden[:] = False
+    ref.hidden[6, beams : beams + 3] = True
+    ref.hidden[7, ::3] = True
+
+
+@pytest.mark.parametrize(
+    "drift, disturbed", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_steps_like_the_numpy_env(drift: bool, disturbed: bool) -> None:
     s = EnvSettings(
         cars=8,
         drift=drift,
         lidar=LidarSettings(noise=0.0),
         surface=SurfaceSettings(patches_per_10m=0.5 if drift else 0.0),
+        disturbances=DISTURBED if disturbed else DisturbanceSettings(),
     )
     track = TrackPool(2, seed=3).tracks[1]
     car = Car.builtin("drifter" if drift else "red")
     ref = BatchedEnv(car, track, s, seed=1)
     ref.reset(track=track)
+    if disturbed:
+        fix_disturbances(ref)
     env = JaxEnv(car, [track], s, 8)
     step = jax.jit(env.step)
     rng = np.random.default_rng(0)
@@ -65,9 +104,34 @@ def test_steps_like_the_numpy_env(drift: bool) -> None:
         for name in ("x", "y", "vx", "vy", "yaw_rate"):
             got = np.asarray(getattr(cars, name))[live]
             assert got == pytest.approx(getattr(ref.state, name)[live], abs=2e-3), name
-        assert np.asarray(out.obs)[live] == pytest.approx(r.obs[live], abs=2e-3)
+        obs = np.array(out.obs)
+        # on a segment boundary float32 can pick the neighbour, whose heading differs a little
+        boundary = np.asarray(cars.segment) != ref.segment
+        obs[boundary, -2] = r.obs[boundary, -2]
+        assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
         assert np.asarray(out.terms) == pytest.approx(r.terms, abs=2e-3)
     assert ended > 0  # the comparison covered crashes too
+
+
+def test_draws_disturbances() -> None:
+    track = TrackPool(2, seed=3).tracks[1]
+    s = EnvSettings(disturbances=DISTURBED)
+    cars, _ = JaxEnv(Car.builtin(), [track], s, 512).reset(jax.random.key(0))
+    at = np.asarray(cars.disturb_at)
+    lo, hi = onset_steps(s)
+    due = at < NEVER
+    assert 0.4 < due.mean() < 0.6 and (at[due] >= lo).all() and (at[due] <= hi).all()
+    pull = np.abs(np.asarray(cars.pull))
+    assert (pull >= 0.05 - 1e-6).all() and (pull <= 0.25 + 1e-6).all()
+    gain = np.asarray(cars.gain)
+    assert (gain >= 0.6 - 1e-6).all() and (gain <= 1.5 + 1e-6).all()
+    assert not np.allclose(gain[:, 0], gain[:, 1])
+    hidden = np.asarray(cars.hidden)
+    share = hidden[:, :32].mean(axis=1)
+    assert (share >= 0.09).all() and (share <= 0.51).all()
+    assert 0.35 < hidden[:, 32].mean() < 0.65 and not hidden[:, 35:].any()
+    quiet, _ = JaxEnv(Car.builtin(), [track], EnvSettings(), 4).reset(jax.random.key(0))
+    assert (np.asarray(quiet.disturb_at) == NEVER).all()
 
 
 def test_actor_exports_to_keras() -> None:
