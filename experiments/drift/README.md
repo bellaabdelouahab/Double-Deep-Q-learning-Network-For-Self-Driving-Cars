@@ -13,3 +13,11 @@ motor lag, tyre relaxation, drag) with a few low-grip patches per track.
 
 `sac_drifter.json`: `sac_drift_v2` on the built-in `drifter` car (hard tyres, 45° lock,
 rear-biased brake), which slides on partial throttle like an RC drift chassis.
+
+**Does it drift?** `slides.py <run folder> [transitions]` prints how much an evaluation's
+drives slide. `sac_drift_v2` at 900k (4.5 laps, the 60 s ceiling) never passes 10° of rear
+slip: it races at the edge of grip. `sac_drifter` passes 10° 4% of the time.
+
+`style_weight3.json` and `style_angle.json`: 400k-transition tests on the drifter car of two
+ways to get real slides: drift weight 3, or paying only for 10-35° of slip. They evaluate
+with 120 s drives (`eval_seconds`), past the 60 s lap ceiling.
