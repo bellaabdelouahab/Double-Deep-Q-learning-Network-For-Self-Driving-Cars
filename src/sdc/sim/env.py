@@ -158,6 +158,7 @@ class Step:
 class BatchedEnv:
     discs: Array = np.zeros((0, 3))  # obstacles: x, y, radius (sim/obstacles.py)
     disc_velocity: Array = np.zeros((0, 2))
+    last_controls: Array  # the controls applied last step, (cars, 3)
 
     def __init__(
         self,
@@ -365,7 +366,7 @@ class BatchedEnv:
         self.stall_time = np.zeros(n)
         self.steps = np.zeros(n, dtype=np.int64)
         self.scan = np.zeros((n, s.lidar.beams))
-        self.last_controls: Array = np.zeros((n, 3))
+        self.last_controls = np.zeros((n, 3))
         self.accel: Array = np.zeros((n, 2))  # forward and sideways, m/s², car frame
         self._last_v: Array = np.zeros((n, 2))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
