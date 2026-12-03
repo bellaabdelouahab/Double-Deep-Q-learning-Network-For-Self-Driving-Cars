@@ -118,3 +118,80 @@ def test_learning_rate_decays_to_final() -> None:
     assert 1e-4 < float(lr(5)) < 1e-3
     assert float(lr(10)) == pytest.approx(1e-4) and float(lr(50)) == pytest.approx(1e-4)
     assert SAC(4, s).learning_rate == 1e-3
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_contexts_match_the_numpy_env(drift: bool) -> None:
+    from sdc.training.context import GeneralistSettings, sample_weights
+
+    s = EnvSettings(cars=6, drift=drift)
+    track = TrackPool(1, seed=3).tracks[0]
+    car = Car.builtin("drifter" if drift else "red")
+    ref = BatchedEnv(car, track, s, seed=1)
+    weights = sample_weights(GeneralistSettings(), 0.99, np.random.default_rng(0), 6)
+    ref.car_weights[:] = weights
+    env = JaxEnv(car, [track], s, 6)
+    got = np.asarray(env.contexts(jnp.asarray(weights, jnp.float32)))
+    assert got == pytest.approx(ref.context, abs=1e-6)
+    base = np.tile(s.rewards.vector(), (6, 1))
+    assert np.asarray(env.contexts(jnp.asarray(base))) == pytest.approx(np.asarray(env.context))
+
+
+def test_relabel_matches_the_numpy_one() -> None:
+    from sdc.agents.base import relabel as numpy_relabel
+    from sdc.jax.training import generalist
+    from sdc.training.context import GeneralistSettings
+
+    rng = np.random.default_rng(0)
+    g = GeneralistSettings(jerk=(0.0, 1.0), g_force=(0.0, 1.0))
+    driven = np.asarray(generalist.sample_weights(g, 0.99, jax.random.key(0), 8))
+    factor = driven[:, 2] / (driven[:, 3] * 0.01)  # time = crash x (1 - gamma) x factor
+    assert (driven >= 0).all() and ((factor >= 1 - 1e-5) & (factor <= 2 + 1e-5)).all()
+    context = np.hstack(
+        [rng.standard_normal((8, 5)), driven / np.abs(driven).sum(1, keepdims=True)]
+    ).astype(np.float32)
+    terms = rng.standard_normal((8, 7)).astype(np.float32)
+    weights = np.array(generalist.sample_weights(g, 0.99, jax.random.key(1), 8))
+    weights[::2] = np.nan  # these keep the weights they were driven with
+    want_reward, want_context = numpy_relabel(context, terms, weights)
+    reward, ctx = generalist.relabel(jnp.asarray(context), jnp.asarray(terms), jnp.asarray(weights))
+    assert np.asarray(reward) == pytest.approx(want_reward, abs=1e-5)
+    assert np.asarray(ctx) == pytest.approx(want_context, abs=1e-6)
+
+
+def test_generalist_trains_advances_and_resumes(tmp_path) -> None:
+    from sdc.jax.training.trainer import JaxTrainer
+    from sdc.training.context import GeneralistSettings
+    from sdc.training.trainer import TrainSettings
+
+    with open("experiments/jax/drift_gpu.json") as f:
+        s = TrainSettings.from_dict(json.load(f))
+    s = s.replace(
+        transitions=3_000,
+        train_tracks=2,
+        eval_tracks=1,
+        eval_cars=1,
+        eval_every=1_500,
+        checkpoint_every=1_500,
+        log_every=1_000,
+        eval_seconds=2.0,
+        keep_episodes=False,
+        jax=s.jax.replace(cars=16, steps_per_call=4),
+        sac=s.sac.replace(batch_size=64, replay_size=4_000, learning_starts=500),
+        # any score advances; "drift mixed in" is skipped, the JAX env runs one physics model
+        generalist=GeneralistSettings(enabled=True, advance_laps=-1.0),
+    )
+    trainer = JaxTrainer(tmp_path / "run", s)
+    weights = np.asarray(trainer.carry["weights"])
+    assert weights == pytest.approx(np.tile(s.env.rewards.vector(), (16, 1)))  # stage "fixed"
+    trainer.run()
+    assert trainer.curriculum is not None and trainer.curriculum.name == "weights sampled"
+    weights = np.asarray(trainer.carry["weights"])
+    assert np.ptp(weights[:, 0]) > 0  # cars that started over drew their own weights
+    assert (tmp_path / "run" / "best.keras").exists()
+    assert len((tmp_path / "run" / "eval.csv").read_text().splitlines()) == 3
+    assert "stage" in (tmp_path / "run" / "train.csv").read_text().splitlines()[0]
+    again = JaxTrainer(tmp_path / "run")
+    assert again.transitions >= 3_000
+    assert again.curriculum is not None and again.curriculum.name == "weights sampled"
+    assert np.asarray(again.carry["weights"]) == pytest.approx(weights)

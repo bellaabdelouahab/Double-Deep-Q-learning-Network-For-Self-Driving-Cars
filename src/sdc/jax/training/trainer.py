@@ -24,12 +24,14 @@ import numpy as np
 from sdc.agents import sac as keras_sac
 from sdc.jax.agents.sac import SAC, Batch, keras_weights
 from sdc.jax.sim import JaxEnv
+from sdc.jax.training import generalist
 from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.env import End
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
+from sdc.training.context import Curriculum
 from sdc.training.library import EvalRecorder
 from sdc.training.trainer import TrainSettings, evaluate, track_file
 
@@ -37,7 +39,8 @@ log = logging.getLogger(__name__)
 
 
 class Replay:
-    """Ring buffer on the device. The context is the same for every car, so it isn't kept."""
+    """Ring buffer on the device. Each row keeps the reward weights it was driven with, from
+    which `JaxEnv.contexts` rebuilds its context (the rest of it is the same for every car)."""
 
     @staticmethod
     def empty(capacity: int, obs: int) -> dict[str, jax.Array]:
@@ -46,6 +49,7 @@ class Replay:
             "next_obs": jnp.zeros((capacity, obs), jnp.float32),
             "action": jnp.zeros((capacity, 3), jnp.float32),
             "terms": jnp.zeros((capacity, len(rewards.TERMS)), jnp.float32),
+            "weights": jnp.zeros((capacity, len(rewards.TERMS)), jnp.float32),
             "terminated": jnp.zeros(capacity, jnp.float32),
         }
 
@@ -64,8 +68,8 @@ class JaxTrainer:
             s.save(saved)
         if s.jax is None or s.algorithm != "sac":
             raise SettingsError("the JAX trainer trains SAC, with `jax` settings")
-        if s.generalist.enabled or s.safety is not None or s.demos:
-            raise SettingsError("the JAX trainer has no generalist, safety layer or demos yet")
+        if s.safety is not None or s.demos:
+            raise SettingsError("the JAX trainer has no safety layer or demos yet")
         jx = s.jax
         self.car = Car.builtin(s.car)
         drawn = [Track.load(str(track_file(name))) for name in s.track_files]
@@ -89,6 +93,17 @@ class JaxTrainer:
         self.next_log = s.log_every
         key = jax.random.key(s.seed)
         cars, obs = env.reset(key)
+        # a generalist draws each car's reward weights as its episode starts (see generalist.py)
+        self.curriculum: Curriculum | None = None
+        self.base = jnp.asarray(s.env.rewards.vector(), jnp.float32)
+        extra: dict[str, Any] = {}
+        if s.generalist.enabled:
+            self.curriculum = Curriculum(s.generalist, s.env.rewards, s.env.drift, s.sac.gamma)
+            self.curriculum.stage = stage = generalist.jax_stage(self.curriculum.stage)
+            extra = {
+                "stage": jnp.asarray(stage, jnp.int32),
+                "weights": self._episode_weights(stage, jax.random.fold_in(key, 3)),
+            }
         self.carry = {
             "cars": cars,
             "obs": obs,
@@ -98,10 +113,24 @@ class JaxTrainer:
             "next": jnp.zeros((), jnp.int32),
             "size": jnp.zeros((), jnp.int32),
             "key": jax.random.fold_in(key, 2),
+            **extra,
         }
         self._call = jax.jit(self._iteration, donate_argnums=0)
         if (folder / "checkpoint" / "trainer.json").exists():
             self._resume()
+            if self.curriculum is not None:
+                self.curriculum.stage = int(self.carry["stage"])
+
+    def _episode_weights(self, stage: jax.Array | int, key: jax.Array) -> jax.Array:
+        """Reward weights for every car starting an episode at a curriculum stage, (cars, T);
+        the run's own until weights are sampled."""
+        n = self.env.n
+        base = jnp.broadcast_to(self.base, (n, self.base.shape[0]))
+        if self.curriculum is None:
+            return base
+        s = self.settings
+        drawn = generalist.sample_weights(s.generalist, s.sac.gamma, key, n)
+        return jnp.where(jnp.asarray(stage) >= generalist.SAMPLED, drawn, base)
 
     # --- the compiled part ---
 
@@ -109,15 +138,17 @@ class JaxTrainer:
         """`steps_per_call` env steps, then their updates. Returns the new carry and sums of
         (episodes, laps, crashes, returns, loss, q, entropy) for the log."""
         s, env, sac = self.settings, self.env, self.sac
-        n, capacity = env.n, s.sac.replay_size
-        context = env.context
-        ready_at = max(s.sac.learning_starts, s.sac.batch_size)
-        weights = jnp.asarray(env.weights, jnp.float32)
+        n, capacity, batch = env.n, s.sac.replay_size, s.sac.batch_size
+        ready_at = max(s.sac.learning_starts, batch)
+        base = jnp.broadcast_to(self.base, (n, self.base.shape[0]))
+        stage = carry.get("stage", jnp.zeros((), jnp.int32))
+        relabelling = (stage >= generalist.SAMPLED) & (s.generalist.relabel_share > 0)
 
         def drive(carry: dict[str, Any], _: None) -> tuple[dict[str, Any], jax.Array]:
-            key, k1, k2, k3 = jax.random.split(carry["key"], 4)
+            key, k1, k2, k3, k4 = jax.random.split(carry["key"], 5)
             obs = carry["obs"]
-            x = jnp.concatenate([obs, context], axis=1)
+            weights = carry.get("weights", base)
+            x = jnp.concatenate([obs, env.contexts(weights)], axis=1)
             ready = carry["size"] >= ready_at
             a = jnp.where(
                 ready,
@@ -136,9 +167,10 @@ class JaxTrainer:
                 .set(jnp.where(done[:, None], out.final_obs, out.obs)),
                 "action": replay["action"].at[rows].set(a),
                 "terms": replay["terms"].at[rows].set(out.terms.astype(jnp.float32)),
+                "weights": replay["weights"].at[rows].set(weights),
                 "terminated": replay["terminated"].at[rows].set(out.terminated),
             }
-            ret = carry["ret"] + env.reward(out.terms)
+            ret = carry["ret"] + generalist.combine(out.terms, weights)
             crashed = (out.end == End.CRASH) | (out.end == End.SPIN) | (out.end == End.STALL)
             stats = jnp.stack(
                 [
@@ -158,6 +190,9 @@ class JaxTrainer:
                 "size": jnp.minimum(carry["size"] + n, capacity),
                 "key": key,
             }
+            if "weights" in carry:  # cars starting over draw their next episode's weights
+                fresh = self._episode_weights(stage, k4)
+                carry["weights"] = jnp.where(done[:, None], fresh, weights)
             return carry, stats
 
         steps = s.jax.steps_per_call  # type: ignore[union-attr]
@@ -165,21 +200,24 @@ class JaxTrainer:
 
         def learn(state_key: tuple[Any, jax.Array], _: None) -> tuple[Any, jax.Array]:
             state, key = state_key
-            key, k1, k2 = jax.random.split(key, 3)
-            i = jax.random.randint(k1, (s.sac.batch_size,), 0, carry["size"])
+            key, k1, k2, k3, k4 = jax.random.split(key, 5)
+            i = jax.random.randint(k1, (batch,), 0, carry["size"])
             r = carry["replay"]
-            terms = r["terms"][i]
-            reward = (terms * weights * jnp.asarray(rewards.SIGNS, jnp.float32)).sum(-1)
-            reward = reward / jnp.abs(weights).sum() * s.sac.reward_scale
-            ctx = jnp.broadcast_to(context[0], (s.sac.batch_size, context.shape[1]))
-            batch = Batch(
+            # a share of the rows learn under fresh weights (Curriculum.relabel); NaN keeps
+            # the ones they were driven with
+            g = s.generalist
+            fresh = relabelling & (jax.random.uniform(k3, (batch,)) < g.relabel_share)
+            drawn = generalist.sample_weights(g, s.sac.gamma, k4, batch)
+            new = jnp.where(fresh[:, None], drawn, jnp.nan)
+            reward, ctx = generalist.relabel(env.contexts(r["weights"][i]), r["terms"][i], new)
+            b = Batch(
                 jnp.concatenate([r["obs"][i], ctx], axis=1),
                 r["action"][i],
-                reward,
+                reward * s.sac.reward_scale,
                 jnp.concatenate([r["next_obs"][i], ctx], axis=1),
                 r["terminated"][i],
             )
-            state, stats = sac.update(state, batch, k2)
+            state, stats = sac.update(state, b, k2)
             return (state, key), stats
 
         def train(carry: dict[str, Any]) -> tuple[dict[str, Any], jax.Array]:
@@ -216,6 +254,7 @@ class JaxTrainer:
                 row = {
                     "transitions": self.transitions,
                     "updates": self.updates,
+                    **({"stage": self.curriculum.stage} if self.curriculum else {}),
                     "epsilon": 0.0,
                     "per_second": round(
                         (self.transitions - started_at) / (time.perf_counter() - started)
@@ -262,6 +301,11 @@ class JaxTrainer:
         if result.laps > self.best:
             self.best = result.laps
             self.player.save_policy(self.folder / "best.keras")
+        # a generalist is scored at the run's own weights, like the Keras trainer's
+        if self.curriculum is not None and self.curriculum.advance(result.laps):
+            self.curriculum.stage = generalist.jax_stage(self.curriculum.stage)
+            self.carry = {**self.carry, "stage": jnp.asarray(self.curriculum.stage, jnp.int32)}
+            log.info("curriculum: on to stage %d, %s", self.curriculum.stage, self.curriculum.name)
 
     # --- saving ---
 

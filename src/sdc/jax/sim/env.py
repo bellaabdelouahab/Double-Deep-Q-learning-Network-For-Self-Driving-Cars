@@ -53,6 +53,8 @@ class JaxEnv:
         self.params = p = ref.params
         self.obs_size, self.context_size = ref.obs_size, ref.context_size
         self.context = jnp.asarray(np.tile(ref.context, (cars, 1)))
+        # the car's part and the drift flag; the reward weights follow, per car (`contexts`)
+        self.car_context = jnp.asarray(ref.context[0, : -len(rewards.TERMS)])
         self.weights = s.rewards.vector()
         self.grip = tuple(float(v) for v in grip_params(p))
         self.drift = tuple(float(v) for v in drift_params(p, s.blend_speed))
@@ -222,6 +224,12 @@ class JaxEnv:
         return c, Step(
             obs, terms, terminated, truncated, final_obs, end, episode_progress, episode_laps
         )
+
+    def contexts(self, weights: jax.Array) -> jax.Array:
+        """`BatchedEnv.context` for cars driving with their own reward weights (rows, T)."""
+        w = weights / jnp.abs(weights).sum(axis=-1, keepdims=True)
+        car = jnp.broadcast_to(self.car_context, (*w.shape[:-1], self.car_context.shape[0]))
+        return jnp.concatenate([car, w], axis=-1).astype(jnp.float32)
 
     def reward(self, terms: jax.Array) -> jax.Array:
         """`rewards.combine` with the env's weights."""
