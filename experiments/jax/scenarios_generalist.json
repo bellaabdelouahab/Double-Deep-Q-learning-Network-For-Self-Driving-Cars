@@ -6,8 +6,8 @@
   "train_tracks": 32,
   "eval_tracks": 4,
   "eval_cars": 8,
-  "eval_every": 1000000,
-  "checkpoint_every": 1000000,
+  "eval_every": 2500000,
+  "checkpoint_every": 2500000,
   "log_every": 100000,
   "keep_replay": false,
   "demos": [],
@@ -135,6 +135,8 @@
     "library": "scenarios/library",
     "count": 1000,
     "share": 0.7,
-    "eval_per_family": 1
+    "eval_per_family": 1,
+    "build_per_family": 9,
+    "build_seed": 0
   }
 }
