@@ -197,6 +197,8 @@ The centre line is the source of truth. The grid and distance field are derived 
 }
 ```
 
+Two cars are built in: `red`, a grip car on rubber tyres, and `drifter`, set up like an RC drift chassis: hard plastic tyres (mu 0.55), 45° of steering lock for counter-steer, rear drive and a rear-biased brake (`brake_front` 0.3). It holds a steady 10-25° slide on partial throttle where `red` grips, and spins if floored. Set `"car": "drifter"` in a run's settings.
+
 **Scaling rules** when only the size changes (each can be overridden):
 - wheelbase and `cg_to_front` scale with length
 - mass scales with length × width × a fixed height (constant density)

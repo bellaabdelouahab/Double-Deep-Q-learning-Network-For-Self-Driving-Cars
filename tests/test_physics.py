@@ -361,3 +361,11 @@ def test_rear_brake_bias_swings_the_car_round():
         rows = corner(dataclasses.replace(p, brake_front=bias), 0.3, -1.0, 0.0, 40, settle=0.4)
         yaw[bias] = rows[-1, 1]
     assert yaw[0.2] > 3 * yaw[0.8]  # front-biased brakes push wide, rear-biased ones rotate
+
+
+def test_the_drift_car_holds_a_slide_where_the_grip_car_grips():
+    slip = {}
+    for name in ("red", "drifter"):
+        rows = corner(Car.builtin(name).params(), 0.3, 0.6, 0.0, 300, v0=5.0)
+        slip[name] = rows[-1, 2]
+    assert slip["red"] < 6 < 10 < slip["drifter"] < 25  # a steady drift angle, not a spin
