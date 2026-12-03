@@ -36,9 +36,13 @@ class ScenarioSettings(Settings):
     count: int = 1000  # scenarios trained on: a random subset (by the run's seed) of the rest
     share: float = 0.7  # of the episodes driven on scenarios, the rest on generated tracks
     eval_per_family: int = 1  # instances of every family held out and evaluated on
+    # a missing library is built first (`sdc scenarios build --per-family N --seed S`), so a
+    # cloud run makes the same library as a local one; 0: a missing library is an error
+    build_per_family: int = 9
+    build_seed: int = 0
 
     def validate(self) -> None:
-        if self.count < 0 or self.eval_per_family < 0:
+        if self.count < 0 or self.eval_per_family < 0 or self.build_per_family < 0:
             raise SettingsError("scenarios: count and eval_per_family can't be negative")
         if not 0 <= self.share <= 1:
             raise SettingsError("scenarios: share must be in [0, 1]")
@@ -60,6 +64,10 @@ def load(s: ScenarioSettings, seed: int) -> tuple[list[Track], list[Track]]:
     if s.library is None:
         return [], []
     folder = s.folder()
+    if not folder.is_dir() and s.build_per_family > 0:
+        _, failed = library.build(s.build_per_family, s.build_seed, folder)
+        for name, why in failed.items():
+            print(f"scenarios: family {name} skipped: {why}")
     if not folder.is_dir():
         raise SettingsError(f"scenarios: no library at {folder} (sdc scenarios build)")
     train, held = library.split(folder, s.count, s.eval_per_family, seed)
