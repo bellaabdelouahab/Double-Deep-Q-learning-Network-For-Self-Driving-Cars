@@ -21,9 +21,18 @@ def small(**kw):
 
 
 def test_handbrake_maps_both_ways():
-    squashed = np.array([[0.3, -1.0, -1.0], [-0.2, 0.5, 1.0]], np.float32)
-    assert to_env(squashed)[:, 2] == pytest.approx([0.0, 1.0])
+    squashed = np.array([[0.3, -1.0, -1.0], [-0.2, 0.5, 1.0], [0.0, 0.0, 0.4]], np.float32)
+    assert to_env(squashed)[:, 2] == pytest.approx([0.0, 1.0, 0.4])
     assert from_env(to_env(squashed)) == pytest.approx(squashed)
+    assert to_env(np.zeros((1, 3)))[0, 2] == 0.0  # a neutral actor leaves it off
+    old = to_env(squashed, "half")
+    assert old[:, 2] == pytest.approx([0.0, 1.0, 0.7])
+    assert from_env(old, "half") == pytest.approx(squashed)
+
+
+def test_old_runs_keep_the_half_handbrake_they_trained_with():
+    assert SACSettings().handbrake_rest == "off"
+    assert SACSettings.from_dict({"schema": 1}).handbrake_rest == "half"
 
 
 def test_settings_check_their_values():

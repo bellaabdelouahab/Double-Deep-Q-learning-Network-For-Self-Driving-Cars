@@ -69,7 +69,7 @@ def main() -> None:
         env = BatchedEnv(
             car, tracks[0], s.env.replace(cars=args.cars, drift=drift, rewards=weights)
         )
-        agent = load_player(args.run / args.policy, env.obs_size, env.context_size)
+        agent = load_player(args.run / args.policy, env.obs_size, env.context_size, s.sac)
         r = drive(agent, env, tracks, seed=0)
         print(f"{name:18} {r['laps']:6.2f} {r['speed']:6.2f} {r['crash']:6.2f} {r['slid_m']:7.1f}")
 

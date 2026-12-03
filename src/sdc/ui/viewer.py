@@ -761,7 +761,8 @@ def watch(
     if policy is not None:
         from sdc.agents.policy import load_player
 
-        agent = load_player(policy, env.obs_size, env.context_size)
+        sac = run_settings.sac if run_settings is not None else None
+        agent = load_player(policy, env.obs_size, env.context_size, sac)
     viewer = Viewer(env, agent, tracks, human, train_settings)
     if replay is not None:
         viewer.watch_recording(*replay)
