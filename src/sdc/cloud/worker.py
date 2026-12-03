@@ -64,8 +64,8 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
 
     check_self(args.sha256)
-    if not (3, 10) <= sys.version_info[:2] <= (3, 12):
-        sys.exit(f"sdc needs Python 3.10-3.12, this is {sys.version.split()[0]}")
+    if not (3, 10) <= sys.version_info[:2] <= (3, 13):
+        sys.exit(f"sdc needs Python 3.10-3.13, this is {sys.version.split()[0]}")
     out = output_dir()
     out.mkdir(parents=True, exist_ok=True)
     if not args.no_install:
