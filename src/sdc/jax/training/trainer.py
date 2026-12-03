@@ -29,7 +29,7 @@ from sdc.agents import sac as keras_sac
 from sdc.agents.nets import fit, widen_rows
 from sdc.jax.agents.sac import SAC, Batch, State, from_keras, keras_weights
 from sdc.jax.sim import JaxEnv
-from sdc.jax.training import generalist
+from sdc.jax.training import archive, generalist
 from sdc.settings import SettingsError
 from sdc.sim import rewards
 from sdc.sim.car import Car
@@ -38,6 +38,7 @@ from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
 from sdc.training import scenarios
 from sdc.training.context import Curriculum
+from sdc.training.explore import learnability_weights
 from sdc.training.library import EvalRecorder
 from sdc.training.trainer import TrainSettings, evaluate, init_run, track_file, training_pool
 
@@ -100,6 +101,11 @@ class JaxTrainer:
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         weights = None if pool.weights is None else list(pool.weights)
         self.env = env = JaxEnv(self.car, pool.tracks, s.env, jx.cars, weights)
+        # learnability reweighs the scenarios within their share of the pool
+        self.pool_weights = np.full(len(pool), 1 / len(pool))
+        if pool.weights is not None:
+            self.pool_weights = pool.weights
+        self.scenario = np.array([t.scenario is not None for t in pool.tracks])
         decay = round(max(s.transitions - s.sac.learning_starts, 0) * s.sac.replay_ratio)
         self.sac = SAC(env.obs_size + env.context_size, s.sac, jx.final_learning_rate, decay)
         # plays the exported actor in evaluations, and saves it as best.keras; on the CPU,
@@ -112,7 +118,8 @@ class JaxTrainer:
         )
         self.updates_per_call = max(1, round(jx.cars * jx.steps_per_call * s.sac.replay_ratio))
         self.transitions = self.updates = self.episodes = 0
-        self.best = -np.inf
+        self.best = self.best_scenarios = -np.inf
+        self.next_reweight = s.explore.reweight_every
         self.next_eval, self.next_checkpoint = s.eval_every, s.checkpoint_every
         self.next_log = s.log_every
         key = jax.random.key(s.seed)
@@ -138,6 +145,7 @@ class JaxTrainer:
             "size": jnp.zeros((), jnp.int32),
             "key": jax.random.fold_in(key, 2),
             **extra,
+            **self._explore_carry(cars),
         }
         self._call = jax.jit(self._iteration, donate_argnums=0)
         if (folder / "checkpoint" / "trainer.json").exists():
@@ -146,6 +154,16 @@ class JaxTrainer:
                 self.curriculum.stage = int(self.carry["stage"])
         elif s.init_from is not None:
             self._warm_start(s.init_from)
+
+    def _explore_carry(self, cars: Any) -> dict[str, Any]:
+        """What learnability and the archive keep in the carry; nothing when they are off."""
+        ex, out = self.settings.explore, dict[str, Any]()
+        if ex.learnability:
+            out["success"] = jnp.full(len(self.scenario), 0.5)
+            out["logits"] = jnp.log(jnp.asarray(self.pool_weights, jnp.float32))
+        if ex.archive:
+            out["archive"] = archive.empty(ex, cars, len(self.scenario))
+        return out
 
     def _episode_weights(self, stage: jax.Array | int, key: jax.Array) -> jax.Array:
         """Reward weights for every car starting an episode at a curriculum stage, (cars, T);
@@ -163,7 +181,7 @@ class JaxTrainer:
     def _iteration(self, carry: dict[str, Any]) -> tuple[dict[str, Any], jax.Array]:
         """`steps_per_call` env steps, then their updates. Returns the new carry and sums of
         (episodes, laps, crashes, returns, loss, q, entropy) for the log."""
-        s, env, sac = self.settings, self.env, self.sac
+        s, env, sac, ex = self.settings, self.env, self.sac, self.settings.explore
         n, capacity, batch = env.n, s.sac.replay_size, s.sac.batch_size
         ready_at = max(s.sac.learning_starts, batch)
         base = jnp.broadcast_to(self.base, (n, self.base.shape[0]))
@@ -182,7 +200,12 @@ class JaxTrainer:
                 jax.random.uniform(k2, (n, 3), minval=-1.0, maxval=1.0),
             )
             hb = jnp.maximum(a[:, 2], 0) if s.sac.handbrake_rest == "off" else (a[:, 2] + 1) / 2
-            cars, out = env.step(carry["cars"], a.at[:, 2].set(hb), k3)
+            restart = None
+            if "archive" in carry:
+                states, use, slot = archive.draw(ex, carry["archive"], jax.random.fold_in(k4, 7))
+                restart = (states, use)
+            before = carry["cars"]
+            cars, out = env.step(before, a.at[:, 2].set(hb), k3, carry.get("logits"), restart)
             done = out.terminated | out.truncated
             rows = (carry["next"] + jnp.arange(n)) % capacity
             replay = carry["replay"]
@@ -216,6 +239,18 @@ class JaxTrainer:
                 "size": jnp.minimum(carry["size"] + n, capacity),
                 "key": key,
             }
+            # an episode succeeds if it times out or covers success_laps (training/explore.py)
+            success = (out.end == End.TIME) | (out.episode_laps >= ex.success_laps)
+            placed = done  # episodes from the track's own start
+            if "archive" in carry:
+                placed = done & (carry["archive"].origin < 0)
+                carry["archive"] = self._archive_step(
+                    carry["archive"], cars, done, success, use, slot
+                )
+            if "success" in carry:  # counted on the track they drove
+                carry["success"] = archive.ema(
+                    carry["success"], before.track, placed, success, ex.success_rate
+                )
             if "weights" in carry:  # cars starting over draw their next episode's weights
                 fresh = self._episode_weights(stage, k4)
                 carry["weights"] = jnp.where(done[:, None], fresh, weights)
@@ -258,6 +293,23 @@ class JaxTrainer:
         carry, learned = jax.lax.cond(carry["size"] >= ready_at, train, wait, carry)
         return carry, jnp.concatenate([driven.sum(axis=0), learned])
 
+    def _archive_step(
+        self,
+        a: archive.Archive,
+        cars: Any,
+        done: jax.Array,
+        success: jax.Array,
+        use: jax.Array,
+        slot: jax.Array,
+    ) -> archive.Archive:
+        """The archive after a step: the success of the episodes that ended from its states,
+        where the new ones start from, and the live cars' cells."""
+        ex = self.settings.explore
+        p = archive.ema(a.p, a.origin, done & (a.origin >= 0), success, ex.success_rate)
+        origin = jnp.where(done, jnp.where(use, slot, -1), a.origin)
+        a = a._replace(p=p, origin=origin)
+        return archive.keep(ex, a, cars, archive.cells(ex, self.env.tracks, cars), ~done)
+
     # --- the loop ---
 
     def run(self) -> None:
@@ -272,6 +324,10 @@ class JaxTrainer:
             if not np.isnan(out[4]):
                 learned = out[4:]
                 self.updates += self.updates_per_call
+            if s.explore.learnability and self.updates >= self.next_reweight:
+                self._reweight()
+                while self.next_reweight <= self.updates:
+                    self.next_reweight += s.explore.reweight_every
             self.transitions += per_call
             self.episodes += int(out[0])
             if self.transitions >= self.next_log:
@@ -294,6 +350,7 @@ class JaxTrainer:
                         for k, v in zip(("loss", "q", "entropy"), learned, strict=True)
                     },
                     "alpha": round(alpha, 4),
+                    **self._explore_row(),
                 }
                 self._write("train.csv", row)
                 log.info(" ".join(f"{k}={v}" for k, v in row.items()))
@@ -309,6 +366,25 @@ class JaxTrainer:
                 while self.next_checkpoint <= self.transitions:
                     self.next_checkpoint += s.checkpoint_every
         self.checkpoint()
+
+    def _reweight(self) -> None:
+        """Draw the scenarios by learnability from now on."""
+        p = np.asarray(self.carry["success"])
+        w = learnability_weights(self.pool_weights, self.scenario, p, self.settings.explore.floor)
+        self.carry = {**self.carry, "logits": jnp.log(jnp.asarray(w, jnp.float32))}
+
+    def _explore_row(self) -> dict[str, Any]:
+        """Log columns of learnability and the archive: the scenarios' mean success, the
+        states archived and the cells any car has reached."""
+        row: dict[str, Any] = {}
+        if "success" in self.carry and self.scenario.any():
+            p = np.asarray(self.carry["success"])[self.scenario]
+            row["success"] = round(float(p.mean()), 4)
+        if "archive" in self.carry:
+            a = self.carry["archive"]
+            row["archive"] = int((a.cell >= 0).sum())
+            row["cells"] = int((a.visits > 0).sum())
+        return row
 
     def _evaluate(self) -> None:
         s = self.settings
@@ -330,6 +406,12 @@ class JaxTrainer:
             )
             for r in rows:
                 self._write("scenarios.csv", {"transitions": self.transitions, **r})
+            # the policy best on the held-out scenarios: mean progress over their families
+            score = float(np.mean([r["progress"] for r in rows if r["group"] == "family"]))
+            if score > self.best_scenarios:
+                self.best_scenarios = score
+                self.player.save_policy(self.folder / "best_scenarios.keras")
+                log.info("best on the held-out scenarios: %.4f m", score)
         if result.laps > self.best:
             self.best = result.laps
             self.player.save_policy(self.folder / "best.keras")
@@ -360,6 +442,8 @@ class JaxTrainer:
             "updates": self.updates,
             "episodes": self.episodes,
             "best": self.best,
+            "best_scenarios": self.best_scenarios,
+            "next_reweight": self.next_reweight,
             "next_eval": self.next_eval,
             "next_checkpoint": self.next_checkpoint,
             "next_log": self.next_log,

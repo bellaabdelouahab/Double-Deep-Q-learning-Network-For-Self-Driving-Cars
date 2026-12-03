@@ -197,15 +197,19 @@ class JaxEnv:
         throttle = jnp.where(braking, throttle * kept, throttle)
         return jnp.stack([steer, throttle, u[:, 2] * kept], axis=1)
 
-    def _place(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:
-        """Fresh episodes for the masked cars: a random track, and a start on it as its row of
-        `Tracks.start` says (anywhere, either way round, for a track without a scenario)."""
+    def _place(
+        self, c: Cars, mask: jax.Array, key: jax.Array, logits: jax.Array | None = None
+    ) -> Cars:
+        """Fresh episodes for the masked cars: a random track (by `logits`, else the env's
+        weights), and a start on it as its row of `Tracks.start` says (anywhere, either way
+        round, for a track without a scenario)."""
         s, tr, n = self.settings, self.tracks, self.n
         k1, k2, k3 = jax.random.split(key, 3)
-        if self.logits is None:
+        logits = self.logits if logits is None else logits
+        if logits is None:
             track = jax.random.randint(k1, (n,), 0, tr.length.shape[0])
         else:
-            track = jax.random.categorical(k1, self.logits, shape=(n,))
+            track = jax.random.categorical(k1, logits, shape=(n,))
         if not s.random_start:
             raise SettingsError("the JAX env starts cars at random points")
         st = tr.start[track]  # (n, len(START))
@@ -238,10 +242,7 @@ class JaxEnv:
                 zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1), track), strict=True)
             ),
         )  # fmt: skip
-        pick = lambda new, old: jnp.where(  # noqa: E731
-            mask.reshape(mask.shape + (1,) * (old.ndim - 1)), new, old
-        )
-        return jax.tree.map(pick, fresh, c)
+        return blend(mask, fresh, c)
 
     # --- public ---
 
@@ -260,8 +261,17 @@ class JaxEnv:
         c = c._replace(scan=self.lidar(c, k3))
         return c, self.observe(c, k2)
 
-    def step(self, c: Cars, actions: jax.Array, key: jax.Array) -> tuple[Cars, Step]:
-        """`BatchedEnv.step` with (cars, 3) actions: steer, throttle -1..1, handbrake 0..1."""
+    def step(
+        self,
+        c: Cars,
+        actions: jax.Array,
+        key: jax.Array,
+        logits: jax.Array | None = None,
+        restart: tuple[Cars, jax.Array] | None = None,
+    ) -> tuple[Cars, Step]:
+        """`BatchedEnv.step` with (cars, 3) actions: steer, throttle -1..1, handbrake 0..1.
+        Cars starting over pick their track by `logits` (None: the env's weights); with
+        `restart`, (states, mask), the masked ones start from those states instead."""
         s, p, tr = self.settings, self.params, self.tracks
         u = jnp.clip(actions, -1.0, 1.0)
         u = u.at[:, 2].set(jnp.maximum(u[:, 2], 0.0))
@@ -335,7 +345,9 @@ class JaxEnv:
         # one LiDAR pass for both: the cars due a scan, and the ones starting over where they
         # start. The last observation of an ended episode keeps its previous scan
         final_obs = self.observe(c, k2)
-        c = self._place(c, done, k3)
+        c = self._place(c, done, k3, logits)
+        if restart is not None:
+            c = blend(done & restart[1], restart[0], c)
         due = (c.steps % self.scan_every == 0) | done
         c = c._replace(scan=jnp.where(due[:, None], self.lidar(c, k1), c.scan))
         obs = self.observe(c, k4)
@@ -354,3 +366,9 @@ class JaxEnv:
         w = jnp.asarray(self.weights, terms.dtype)
         signs = jnp.asarray(rewards.SIGNS, terms.dtype)
         return (terms * w * signs).sum(axis=-1) / jnp.abs(w).sum()
+
+
+def blend(mask: jax.Array, new: Cars, old: Cars) -> Cars:
+    """`new` for the masked cars, `old` for the rest."""
+    pick = lambda a, b: jnp.where(mask.reshape(mask.shape + (1,) * (b.ndim - 1)), a, b)  # noqa: E731
+    return jax.tree.map(pick, new, old)

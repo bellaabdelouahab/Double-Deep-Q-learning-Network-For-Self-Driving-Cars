@@ -40,6 +40,7 @@ from sdc.sim.track_gen import TrackGenSettings, TrackPool, mix_weights
 from sdc.training import scenarios
 from sdc.training.context import Curriculum, GeneralistSettings
 from sdc.training.demos import load_demos
+from sdc.training.explore import ExploreSettings
 from sdc.training.library import EvalRecorder
 from sdc.training.scenarios import ScenarioSettings
 
@@ -134,6 +135,8 @@ class TrainSettings(Settings):
     init_from: str | None = None
     # a scenario library mixed into the training tracks, and evaluated on (scenarios.csv)
     scenarios: ScenarioSettings = field(default_factory=ScenarioSettings)
+    # where episodes start: scenarios by learnability, archived states (JAX trainer only)
+    explore: ExploreSettings = field(default_factory=ExploreSettings)
 
     def validate(self) -> None:
         if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
@@ -149,6 +152,10 @@ class TrainSettings(Settings):
         self.env.rewards.check_discount(self.learner.gamma)
         if self.init_from is not None and not self.init_from.strip():
             raise SettingsError("init_from must name a run")
+        if self.explore.active and self.jax is None:
+            raise SettingsError("explore: only the JAX trainer has learnability and archives")
+        if self.explore.learnability and not self.scenarios.enabled:
+            raise SettingsError("explore: learnability weighs scenarios; set scenarios.library")
 
     @property
     def learner(self) -> DDQNSettings | SACSettings:
