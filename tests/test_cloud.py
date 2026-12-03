@@ -65,3 +65,14 @@ def test_kaggle_push_refuses_a_busy_kernel_and_pins_the_worker(tmp_path, monkeyp
     compile(script, "run.py", "exec")
     assert "f" * 64 in script and "'--no-deps'" in script
     assert kaggle.slug("JAX race_decay seed0") == "sdc-jax-race-decay-seed0"
+
+
+def test_kaggle_status_of_a_new_kernel_is_none(monkeypatch):
+    from sdc.cloud import kaggle
+    from sdc.settings import SettingsError
+
+    def denied(*args: str) -> str:
+        raise SettingsError("kaggle kernels status: Permission 'kernels.get' was denied")
+
+    monkeypatch.setattr(kaggle, "kaggle", denied)
+    assert kaggle.status("me/sdc-new") == "none"

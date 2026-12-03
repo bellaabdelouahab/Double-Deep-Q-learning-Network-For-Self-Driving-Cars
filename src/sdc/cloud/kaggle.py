@@ -62,7 +62,9 @@ def status(kernel: str) -> str:
     try:
         out = kaggle("kernels", "status", kernel)
     except SettingsError as e:
-        if "404" in str(e) or "not found" in str(e).lower():
+        # Kaggle answers a kernel that doesn't exist yet with 404 or, for a private slug, with
+        # "Permission 'kernels.get' was denied"
+        if any(k in str(e).lower() for k in ("404", "not found", "denied")):
             return "none"
         raise
     found = re.search(r'status "(?:KernelWorkerStatus\.)?(\w+)"', out)
