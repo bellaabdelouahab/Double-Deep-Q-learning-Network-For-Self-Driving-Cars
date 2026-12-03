@@ -53,13 +53,16 @@ def test_each_car_steps_with_its_own_physics():
 
 def test_context_follows_each_car():
     e = env(3)
-    w = np.array([[1, 0, 0.05, 10, 0], [2, 1, 0.1, 10, 2], [1, 0, 0.05, 10, 1]], float)
+    w = np.array(
+        [[1, 0, 0.05, 10, 0, 0, 0], [2, 1, 0.1, 10, 2, 0, 0], [1, 0, 0.05, 10, 1, 0, 0]], float
+    )
     e.sampler = lambda rng, k: (w[:k], np.array([False, True, True])[:k])
     e.reset()
     ctx = e.context
     assert ctx.shape == (3, e.context_size)
-    assert ctx[:, -6] == pytest.approx([-1, 1, 1])  # drift flag, before the weights
-    assert ctx[1, -5:] == pytest.approx(w[1] / w[1].sum())
+    k = len(rewards.TERMS)
+    assert ctx[:, -k - 1] == pytest.approx([-1, 1, 1])  # drift flag, before the weights
+    assert ctx[1, -k:] == pytest.approx(w[1] / w[1].sum())
     reward = e.step(np.zeros((3, 3))).reward
     terms = e.step(np.zeros((3, 3))).terms
     assert e.car_weights == pytest.approx(w) and reward.shape == (3,)
@@ -68,12 +71,12 @@ def test_context_follows_each_car():
 
 def test_nan_rows_keep_the_weights_they_were_driven_with():
     context = np.zeros((2, 7), np.float32)
-    context[:, -5:] = [0.5, 0.0, 0.0, 0.5, 0.0]
-    terms = np.array([[1.0, 0, 1, 0, 0], [1.0, 0, 1, 0, 0]])
-    fresh = np.array([[np.nan] * 5, [0.0, 0.0, 0.0, 1.0, 1.0]])
+    context[:, -7:] = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]
+    terms = np.array([[1.0, 0, 1, 0, 0, 0, 0], [1.0, 0, 1, 0, 0, 0, 0]])
+    fresh = np.array([[np.nan] * 7, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]])
     reward, new = relabel(context, terms, fresh)
-    assert reward[0] == pytest.approx(0.5) and new[0, -5:] == pytest.approx(context[0, -5:])
-    assert new[1, -5:] == pytest.approx([0, 0, 0, 0.5, 0.5])
+    assert reward[0] == pytest.approx(0.5) and new[0, -7:] == pytest.approx(context[0, -7:])
+    assert new[1, -7:] == pytest.approx([0, 0, 0, 0.5, 0.5, 0, 0])
 
 
 def test_sampled_weights_never_make_stopping_cheaper():
@@ -121,8 +124,9 @@ def test_trainer_moves_through_the_stages_and_resumes(tmp_path):
     rows = (tmp_path / "run" / "train.csv").read_text().splitlines()
     assert rows[0].split(",")[2] == "stage"
     stored = trainer.agent.replay.context[: trainer.agent.replay.size]
-    assert len(np.unique(stored[:, -6])) == 2  # drift on and off both driven
-    assert len(np.unique(stored[:, -1])) > 2  # and many drift weights
+    k = len(rewards.TERMS)
+    assert len(np.unique(stored[:, -k - 1])) == 2  # drift on and off both driven
+    assert len(np.unique(stored[:, rewards.DRIFT - k])) > 2  # and many drift weights
 
     resumed = Trainer(tmp_path / "run")
     assert resumed.curriculum is not None and resumed.curriculum.stage == 2

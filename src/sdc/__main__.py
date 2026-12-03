@@ -39,10 +39,24 @@ def build_parser() -> argparse.ArgumentParser:
     bring = commands.add_parser("import", help="copy a run folder or .zip into the library")
     bring.add_argument("source")
     bring.add_argument("--name", help="run name in the library (default: the folder's)")
-    cloud = commands.add_parser("cloud", help="print the line that trains in a cloud notebook")
-    cloud.add_argument("settings", help="settings file in the repo, e.g. experiments/...json")
-    cloud.add_argument("--run", help="run name (default: the settings file's)")
+    cloud = commands.add_parser(
+        "cloud", help="print the line that trains in a cloud notebook, or train on Kaggle"
+    )
+    cloud.add_argument(
+        "settings", nargs="+", help="settings files in the repo, e.g. experiments/...json"
+    )
+    cloud.add_argument(
+        "--run", action="append", help="run name per settings file (default: the file's)"
+    )
     cloud.add_argument("--commit", default="origin/main", help="pushed commit to train with")
+    cloud.add_argument("--seconds", type=float, help="stop each run after this long")
+    cloud.add_argument(
+        "--kaggle", action="store_true", help="push to Kaggle (two T4s), one run per GPU"
+    )
+    cloud.add_argument("--kernel", help="Kaggle kernel name (default: sdc-<first run>)")
+    cloud.add_argument(
+        "--wait", action="store_true", help="with --kaggle: follow it, then import the runs"
+    )
     bench = commands.add_parser("bench", help="measure simulator speed")
     bench.add_argument("--cars", type=int, default=16)
     bench.add_argument("--seconds", type=float, default=5.0)
@@ -60,6 +74,18 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
         settings = TrainSettings.load(settings_file) if settings_file else TrainSettings()
         if transitions:
             settings = settings.replace(transitions=transitions)
+    chosen = settings or TrainSettings.load(folder / "settings.json")
+    if chosen.jax is not None:
+        from sdc.jax.training.trainer import JaxTrainer
+
+        jax_trainer = JaxTrainer(folder, settings)
+        print(f"training {run} in {folder} with JAX on {jax_device()}")
+        try:
+            jax_trainer.run()
+        except KeyboardInterrupt:
+            jax_trainer.checkpoint()
+            print(f"stopped at {jax_trainer.transitions:,} transitions, checkpoint saved")
+        return
     trainer = Trainer(folder, settings)
     if transitions and transitions != trainer.settings.transitions:
         print(f"run {run} already exists, continuing to its {trainer.settings.transitions:,}")
@@ -69,6 +95,12 @@ def train(run: str, transitions: int | None, settings_file: str | None) -> None:
     except KeyboardInterrupt:
         trainer.checkpoint()
         print(f"stopped at {trainer.transitions:,} transitions, checkpoint saved")
+
+
+def jax_device() -> str:
+    import jax
+
+    return str(jax.devices()[0].platform).upper()
 
 
 def run_settings(run: str | None) -> TrainSettings | None:
@@ -112,27 +144,73 @@ def replay(run: str, at: int | None) -> int:
     return 0
 
 
-def cloud_line(settings: str, run: str | None, commit: str) -> str:
-    """The notebook line for training `settings` at `commit`, pinned by the worker's hash."""
+def cloud_worker(
+    settings: list[str], runs: list[str] | None, commit: str
+) -> tuple[str, str, str, list[str]]:
+    """The worker at `commit` for training `settings`: (sha, worker url, its hash, its args)."""
     import hashlib
     import subprocess
     from pathlib import Path
 
     from sdc.cloud.worker import REPO
+    from sdc.settings import SettingsError
 
     def git(*args: str) -> bytes:
         return subprocess.run(["git", *args], capture_output=True, check=True).stdout
 
+    names = runs or [Path(s).stem for s in settings]
+    if len(names) != len(settings):
+        raise SettingsError("give one --run per settings file, or none")
     sha = git("rev-parse", commit).decode().strip()
     worker = git("show", f"{sha}:src/sdc/cloud/worker.py")
-    git("cat-file", "-e", f"{sha}:{settings}")  # the worker fetches it from there
-    digest = hashlib.sha256(worker).hexdigest()
+    for path in settings:
+        git("cat-file", "-e", f"{sha}:{path}")  # the worker fetches them from there
     url = f"https://raw.githubusercontent.com/{REPO}/{sha}/src/sdc/cloud/worker.py"
-    name = run or Path(settings).stem
-    return (
-        f"!curl -sL {url} -o worker.py && python worker.py --commit {sha} --sha256 {digest} "
-        f"--settings {settings} --run {name}"
-    )
+    args = ["--commit", sha]
+    for path, name in zip(settings, names, strict=True):
+        args += ["--settings", path, "--run", name]
+    return sha, url, hashlib.sha256(worker).hexdigest(), args
+
+
+def cloud_line(
+    settings: list[str], runs: list[str] | None, commit: str, seconds: float | None = None
+) -> str:
+    """The notebook line for training `settings` at `commit`, pinned by the worker's hash."""
+    _, url, digest, args = cloud_worker(settings, runs, commit)
+    if seconds:
+        args += ["--seconds", str(seconds)]
+    return f"!curl -sL {url} -o worker.py && python worker.py --sha256 {digest} " + " ".join(args)
+
+
+def cloud_kaggle(args: argparse.Namespace) -> int:
+    """Push to Kaggle once; with --wait, follow it and import what it trained."""
+    from pathlib import Path
+
+    from sdc.cloud import kaggle
+    from sdc.paths import data_dir, runs_dir
+    from sdc.training.library import import_run
+
+    _, url, digest, worker_args = cloud_worker(args.settings, args.run, args.commit)
+    # Kaggle's image has jax, tensorflow and numba already: install only what it lacks
+    worker_args += ["--no-deps"]
+    if args.seconds:
+        worker_args += ["--seconds", str(args.seconds)]
+    names = args.run or [Path(s).stem for s in args.settings]
+    kernel = f"{kaggle.user()}/{args.kernel or kaggle.slug(names[0])}"
+    folder = data_dir() / "cloud" / kernel.split("/")[1]
+    kaggle.push(folder / "push", kernel, url, digest, worker_args)
+    print(f"pushed {kernel}: https://www.kaggle.com/code/{kernel} (live log under Logs)")
+    if not args.wait:
+        print(f"later: sdc cloud ... --kaggle --wait, or `kaggle kernels output {kernel}`")
+        return 0
+    state = kaggle.follow(kernel)
+    zips = kaggle.download(kernel, folder / "output")
+    for archive in zips:
+        info = import_run(archive, runs_dir())
+        print(f"imported {info.name}: {info.summary()}")
+    if not zips:
+        print(f"{kernel} ended {state} with no runs; its log is in {folder / 'output'}")
+    return 0 if state.startswith("complete") and zips else 1
 
 
 def bench(cars: int, seconds: float, train: bool = False) -> None:
@@ -170,6 +248,7 @@ def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
 
     from sdc.agents.base import Transitions
     from sdc.agents.sac import SAC, SACSettings
+    from sdc.sim.rewards import TERMS
 
     agent = SAC(obs_size, context_size, SACSettings(replay_size=10_000))
     rng = np.random.default_rng(0)
@@ -181,10 +260,16 @@ def bench_updates(obs_size: int, context_size: int, seconds: float) -> None:
     stop = np.zeros(n, bool)
     agent.add(
         Transitions(
-            rand(obs_size), rand(context_size), rand(3), rand(5), rand(obs_size), stop, stop
+            rand(obs_size),
+            rand(context_size),
+            rand(3),
+            rand(len(TERMS)),
+            rand(obs_size),
+            stop,
+            stop,
         )
     )
-    keep = lambda k: np.full((k, 5), np.nan)  # noqa: E731 - the weights they were stored with
+    keep = lambda k: np.full((k, len(TERMS)), np.nan)  # noqa: E731 - the weights they were stored with
     device = "GPU" if tf.config.list_physical_devices("GPU") else "CPU"
     # the trainer asks for a few steps per env step; a bigger chunk shows the call overhead
     for steps in (4, 32):
@@ -255,10 +340,17 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "cloud":
         import subprocess
 
+        from sdc.settings import SettingsError
+
         try:
-            print(cloud_line(args.settings, args.run, args.commit))
+            if args.kaggle:
+                return cloud_kaggle(args)
+            print(cloud_line(args.settings, args.run, args.commit, args.seconds))
         except (subprocess.CalledProcessError, FileNotFoundError):
-            print("needs a git checkout with the commit pushed and the settings file in it")
+            print("needs a git checkout with the commit pushed and the settings files in it")
+            return 1
+        except SettingsError as e:
+            print(e)
             return 1
     elif args.command == "bench":
         bench(args.cars, args.seconds, args.train)

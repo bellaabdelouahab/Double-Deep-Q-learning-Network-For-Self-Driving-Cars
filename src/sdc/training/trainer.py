@@ -7,6 +7,9 @@ A run folder holds everything about one training run:
     eval.csv        evaluation results
     best.keras      policy with the best evaluation score so far
     checkpoint/     latest resumable state (agent, replay buffer, counters)
+
+A new run can start from the networks of another (`init_from`), say a trained racer that is
+to learn a new goal such as comfort, instead of from scratch.
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ import numpy as np
 from sdc.agents.base import Agent, Transitions
 from sdc.agents.ddqn import DDQN, DDQNSettings
 from sdc.agents.sac import SAC, SACSettings
-from sdc.paths import tracks_dir
+from sdc.paths import runs_dir, tracks_dir
 from sdc.settings import Settings, SettingsError
+from sdc.sim import rewards
 from sdc.sim.car import Car
 from sdc.sim.env import DISCRETE_ACTIONS, BatchedEnv, End, EnvSettings
 from sdc.sim.safety import SafetySettings, guard
@@ -68,6 +72,26 @@ class Throttle:
 
 
 @dataclass(frozen=True)
+class JaxSettings(Settings):
+    """Training on the GPU from end to end (src/sdc/jax), SAC only."""
+
+    SCHEMA: ClassVar[int] = 1
+
+    cars: int = 1024
+    steps_per_call: int = 16  # env steps compiled into one call, followed by their updates
+    # the learning rate at the end of the run, reached on a cosine from sac.learning_rate;
+    # None keeps it constant. Late in long runs a high rate keeps pushing speed up and
+    # crashes follow, so it settles what was learnt instead
+    final_learning_rate: float | None = None
+
+    def validate(self) -> None:
+        if self.cars < 1 or self.steps_per_call < 1:
+            raise SettingsError("jax: cars and steps_per_call must be positive")
+        if self.final_learning_rate is not None and self.final_learning_rate <= 0:
+            raise SettingsError("jax: final_learning_rate must be positive")
+
+
+@dataclass(frozen=True)
 class TrainSettings(Settings):
     SCHEMA: ClassVar[int] = 1
 
@@ -94,12 +118,18 @@ class TrainSettings(Settings):
     track_files: tuple[str, ...] = ()
     # ddqn: 30 discrete actions; sac: continuous controls, the main driver from Phase 6 on
     algorithm: Literal["ddqn", "sac"] = "ddqn"
+    # set: train on the GPU with the JAX simulator and SAC (pip install sdc[jax])
+    jax: JaxSettings | None = None
     env: EnvSettings = field(default_factory=EnvSettings)
     agent: DDQNSettings = field(default_factory=DDQNSettings)
     sac: SACSettings = field(default_factory=SACSettings)
     tracks: TrackGenSettings = field(default_factory=TrackGenSettings)
     # one model for many settings (training/context.py); off: everything as in `env`
     generalist: GeneralistSettings = field(default_factory=GeneralistSettings)
+    # a run in the library whose networks (actor, critics, targets, alpha; not its counters or
+    # replay) a new run starts from: its checkpoint, or just best.keras's actor without one.
+    # Older, narrower networks get zero weights for the context columns added since
+    init_from: str | None = None
 
     def validate(self) -> None:
         if min(self.transitions, self.eval_tracks, self.eval_cars) < 1:
@@ -111,6 +141,8 @@ class TrainSettings(Settings):
         if min(self.eval_every, self.checkpoint_every, self.log_every) < 1:
             raise SettingsError("intervals must be positive")
         self.env.rewards.check_discount(self.learner.gamma)
+        if self.init_from is not None and not self.init_from.strip():
+            raise SettingsError("init_from must name a run")
 
     @property
     def learner(self) -> DDQNSettings | SACSettings:
@@ -130,9 +162,35 @@ class EvalResult:
     crash_rate: float
     mean_return: float
     mean_speed: float  # m/s along the track
+    # comfort: the mean g the passengers feel, and how much the controls move per second
+    mean_g: float = 0.0
+    jerk: float = 0.0
 
     def as_row(self) -> dict[str, float]:
         return {k: round(v, 4) for k, v in self.__dict__.items()}
+
+
+def init_run(name: str) -> Path:
+    """The run folder `init_from` names, checked to hold something to start from."""
+    folder = runs_dir() / name
+    if not (folder / "checkpoint").is_dir() and not (folder / "best.keras").exists():
+        raise SettingsError(f"init_from: no run {name!r} with a checkpoint or best.keras")
+    return folder
+
+
+def warm_start(agent: DDQN | SAC, name: str) -> None:
+    """Start `agent` from the networks of the run `name`: its checkpoint, else its best
+    actor. Counters, optimiser state and replay start fresh."""
+    folder = init_run(name)
+    saved = "actor.weights.h5" if isinstance(agent, SAC) else "online.weights.h5"
+    if (folder / "checkpoint" / saved).exists():
+        agent.warm_start(folder / "checkpoint")
+        log.info("starting from the checkpoint of %s", name)
+    elif (folder / "best.keras").exists():
+        agent.load_policy(folder / "best.keras")
+        log.info("starting from the best policy of %s", name)
+    else:
+        raise SettingsError(f"init_from: {name!r} has no {agent.__class__.__name__} to start from")
 
 
 def make_agent(s: TrainSettings, obs_size: int, context_size: int) -> DDQN | SAC:
@@ -155,10 +213,10 @@ def evaluate(
     """One deterministic episode per car on every track, same starts every time.
     None if `stop()` turned true before it finished."""
     env = BatchedEnv(car, tracks[0], settings.replace(cars=cars), seed=seed)
-    laps, crashes, returns, speeds = [], [], [], []
+    laps, crashes, returns, speeds, gs, jerks = [], [], [], [], [], []
     for k, track in enumerate(tracks):
         obs = env.reset(seed=seed + k, track=track)
-        total = np.zeros(cars)
+        total, felt, moved = np.zeros(cars), np.zeros(cars), np.zeros(cars)
         finished = np.zeros(cars, dtype=bool)
         track_laps, ends = np.zeros(cars), [""] * cars
         if recorder is not None:
@@ -173,13 +231,18 @@ def evaluate(
                 recorder.record(env, controls, ~finished)
             out = env.step(controls)
             total += np.where(finished, 0, out.reward)
+            felt += np.where(finished, 0, out.terms[:, rewards.G_FORCE])
+            moved += np.where(finished, 0, out.terms[:, rewards.JERK])
             done = (out.terminated | out.truncated) & ~finished
             for i in np.flatnonzero(done):
                 laps.append(out.episode_progress[i] / track.length)
                 track_laps[i], ends[i] = laps[-1], End(int(out.end[i])).name.lower()
                 crashes.append(out.end[i] in (End.CRASH, End.SPIN, End.STALL))
                 returns.append(total[i])
-                speeds.append(out.episode_progress[i] / (out.episode_steps[i] * env.agent_dt))
+                seconds = out.episode_steps[i] * env.agent_dt
+                speeds.append(out.episode_progress[i] / seconds)
+                gs.append(felt[i] / seconds)
+                jerks.append(moved[i] / seconds)
             finished |= done
             obs = out.obs
         if recorder is not None:
@@ -189,6 +252,8 @@ def evaluate(
         float(np.mean(crashes)),
         float(np.mean(returns)),
         float(np.mean(speeds)),
+        float(np.mean(gs)),
+        float(np.mean(jerks)),
     )
 
 
@@ -231,7 +296,10 @@ class Trainer:
             (folder / "checkpoint.old").rename(folder / "checkpoint")  # crashed mid-swap
         if (folder / "checkpoint" / "trainer.json").exists():
             self._resume()  # the demos are in the saved replay already, or were dropped with it
-        elif s.demos:
+            return
+        if s.init_from is not None:
+            warm_start(self.agent, s.init_from)
+        if s.demos:
             demos = load_demos(s.demos, self.env.obs_size, self.env.context_size)
             self.agent.add_demos(demos)
             log.info("added %d demonstration steps", len(demos.action))

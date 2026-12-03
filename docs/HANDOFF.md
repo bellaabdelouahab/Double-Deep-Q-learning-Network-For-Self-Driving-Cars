@@ -37,7 +37,8 @@ experiments so they don't mix with the user's own runs.
 | 5: track editor | done; 5b (train on drawn tracks) is in the PR that added this file |
 | 6: drift physics + SAC | done: dynamic bicycle with Pacejka tyres, `algorithm: "sac"` in the trainer |
 | 7: library | done: evaluation drives recorded, Library panel, `sdc runs/replay/import` |
-| 8: cloud | step A built: `sdc cloud` prints a notebook line, `cloud/worker.py` trains and zips the run for `sdc import`; steps B (live) and C (relay) not started |
+| 8: cloud | step A built, and `sdc cloud --kaggle` runs it in one command (2 x T4); steps B (live) and C (relay) not started |
+| JAX path | done: `src/sdc/jax` (sim, SAC, trainer) trains on the GPU; evaluation on the NumPy env |
 | 9: generalist | done: per-episode drift and weights, relabelling, 3-stage curriculum; car profiles still fixed |
 | 10: hardening | done: per-car physics, `randomise` (mass, grip, power, steering, LiDAR noise, delays); hardware run config |
 | 11: ROS | later |
@@ -92,12 +93,41 @@ policy under five styles.
 still churns: argmax over 30 near-duplicate actions flips between updates, and one wrong
 action is a crash. SAC has no argmax and is the main driver from Phase 6 on.
 
-**Speed.** An update of batch 256 costs ~15 ms on one ARM core: real maths, not overhead
+**GPU training (JAX), added after the above.** `src/sdc/jax` mirrors the package
+(`sim/{track,physics,collision,lidar,env}.py`, `agents/sac.py`, `training/trainer.py`) and
+trains end to end on the GPU (`"jax": {...}` in settings). Evaluation exports the actor to
+Keras and scores it on the NumPy env, so Kaggle-trained models work locally. On a Kaggle T4:
+~4.5-7k transitions/s (sim alone ~465k steps/s) against ~150-280/s on the VPS. Details and
+findings are in DESIGN 10.7; short version, on 10-minute runs (~2.5M transitions, 4 eval
+tracks):
+
+- Steadiest recipe: batch 1024, 1 update per 16 transitions.
+- Drift reward peaked ~7.0 laps and then degraded with crashes. Race reward (progress 1,
+  speed 0.5, time 0.05, crash 10, drift 0) reached 7.78 (lr 6e-4) / 7.86 (lr 3e-4), noisy.
+- Race + `jax.final_learning_rate` (3e-4 -> 3e-5, cosine) held 0 crashes from ~1.3M on:
+  best 7.54 / 7.72 laps over 2 seeds, 32 eval drives.
+- Reference: ideal laps with the real motor curve ~8.23 on the eval tracks; a pro driver is
+  90-95% of that (7.4-7.8).
+- Recipe: `experiments/jax/race_gpu.json` (race + comfort, the default: mean best 7.99 laps over 3 seeds, best 8.21 ≈ the ideal 8.23); `race_disturbed.json` adds disturbances.
+
+**Kaggle.** `sdc cloud experiments/jax/race_gpu.json experiments/jax/race_disturbed.json --run race --run disturbed --kaggle --wait`
+pushes a hash-pinned worker as a Kaggle script, one run per GPU, live logs prefixed by run
+name, `--seconds` as a safety stop with checkpoint, `--no-deps` install in ~10 s. It refuses
+to push while that kernel is queued or running (never stack versions; the account allows 2
+GPU sessions). `--wait` follows and imports the zips.
+
+**Comfort.** Reward terms `jerk` and `g_force` (weight 0 by default) are appended to
+`rewards.TERMS`; evaluation reports `mean_g` and `jerk`. Appending keeps the leading context
+columns of older models. Loading/resuming them by zero-row widening is in progress on
+another branch.
+
+**Speed (CPU).** An update of batch 256 costs ~15 ms on one ARM core: real maths, not overhead
 (fused multi-step updates gave ~15%, XLA nothing). SAC does three networks per update, so it
 runs at ~150-280 transitions/s here depending on what else runs. A GPU should give roughly
 8-10x on updates; beyond that the simulation has to move to the GPU too (JAX). The user's call
 (the night of 2026-12-02): only consider the JAX rewrite if training needs much more than ~2M
-transitions; Phase 8 (cloud) is skipped until then.
+transitions; Phase 8 (cloud) is skipped until then. (Superseded: the JAX path and Kaggle
+are built, see above.)
 
 **Next steps**
 
@@ -106,7 +136,10 @@ transitions; Phase 8 (cloud) is skipped until then.
    shows whether the policy responds to the weights.
 3. `experiments/hardening/sac_hardware.json` (hardware profile + randomisation) hasn't been
    run yet; it needs a free core.
-4. Car profile randomisation for the generalist: the physics now takes per-car parameters
+4. Roadmap, in progress on other branches: generalist goal weights in JAX; warm start
+   (`init_from`) with input widening; mid-run disturbances (pull, brake failure, sensitivity,
+   hidden inputs) in both sims. LSTM memory after that.
+5. Car profile randomisation for the generalist: the physics now takes per-car parameters
    (Phase 10), so `Curriculum.episode` could draw them too.
 
 ## Branches

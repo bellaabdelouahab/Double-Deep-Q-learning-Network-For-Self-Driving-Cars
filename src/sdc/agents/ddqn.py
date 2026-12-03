@@ -27,6 +27,7 @@ import numpy as np
 import tensorflow as tf
 
 from sdc.agents.base import Transitions, WeightSampler, relabel
+from sdc.agents.nets import fit, load_model_weights, load_weights, mlp, widen_columns
 from sdc.settings import Migrations, Settings, SettingsError
 from sdc.sim import rewards
 
@@ -126,8 +127,9 @@ class Replay:
     def load(self, path: Path) -> None:
         with np.load(path) as data:
             n = min(len(data["action"]), self.capacity)
-            for f in self._fields:
-                getattr(self, f)[:n] = data[f][-n:]
+            for f in self._fields:  # older runs: a narrower context, fewer reward terms
+                target = getattr(self, f)
+                target[:n] = widen_columns(data[f][-n:], target.shape[-1])
         self.size, self.next = n, n % self.capacity
 
 
@@ -165,12 +167,7 @@ class NStep:
 
 
 def q_network(inputs: int, actions: int, hidden: tuple[int, ...]) -> keras.Model:
-    x = q_in = keras.Input((inputs,))
-    for units in hidden:
-        x = keras.layers.Dense(units)(x)
-        x = keras.layers.LayerNormalization()(x)
-        x = keras.layers.ReLU()(x)
-    return keras.Model(q_in, keras.layers.Dense(actions)(x))
+    return mlp(inputs, actions, hidden)
 
 
 class DDQN:
@@ -188,6 +185,7 @@ class DDQN:
         self.actions = actions
         self.rng = np.random.default_rng(seed)
         keras.utils.set_random_seed(seed)
+        self.obs_size, self.context_size = obs_size, context_size
         inputs = obs_size + context_size
         self.online = q_network(inputs, actions, s.hidden)
         self.target = q_network(inputs, actions, s.hidden)
@@ -216,7 +214,9 @@ class DDQN:
         return s.epsilon_start + (s.epsilon_end - s.epsilon_start) * done
 
     def act(self, obs: np.ndarray, context: np.ndarray, deterministic: bool = False) -> Any:
-        q = self._q(tf.constant(np.hstack([obs, context]), tf.float32)).numpy()
+        # a policy trained before reward terms were added sees just the context it knew
+        x = np.hstack([obs, context[:, : self.context_size]])
+        q = self._q(tf.constant(x, tf.float32)).numpy()
         greedy = q.argmax(axis=1)
         eps = self.settings.epsilon_eval if deterministic else self.epsilon
         explore = self.rng.random(len(greedy)) < eps
@@ -332,25 +332,34 @@ class DDQN:
             self.replay.save(folder / "replay.npz")
 
     def load_state(self, folder: Path) -> None:
-        self.online.load_weights(folder / "online.weights.h5")
-        self.target.load_weights(folder / "target.weights.h5")
-        if self.policy is not self.online:
-            average = folder / "average.weights.h5"
-            self.policy.load_weights(average if average.exists() else folder / "online.weights.h5")
+        """Resume from `save_state`, also one saved before reward terms were added: the first
+        layers get zero weights for the new context columns, which changes nothing."""
+        self.warm_start(folder)
         with np.load(folder / "optimizer.npz") as data:
-            for v, key in zip(self.optimizer.variables, data.files, strict=True):
-                v.assign(data[key])
+            saved = [data[key] for key in data.files]
+        like = [v.numpy() for v in self.optimizer.variables]
+        for v, value in zip(self.optimizer.variables, fit(saved, like), strict=True):
+            v.assign(value)
         counters = json.loads((folder / "agent.json").read_text())
         self.transitions, self.updates = counters["transitions"], counters["updates"]
         self.rng.bit_generator.state = counters["rng"]
         if (folder / "replay.npz").exists():
             self.replay.load(folder / "replay.npz")
 
+    def warm_start(self, folder: Path) -> None:
+        """Only the networks from a `save_state` folder, to start a new run from a trained one:
+        no counters, optimiser state or replay."""
+        load_weights(self.online, folder / "online.weights.h5")
+        load_weights(self.target, folder / "target.weights.h5")
+        if self.policy is not self.online:
+            average = folder / "average.weights.h5"
+            load_weights(self.policy, average if average.exists() else folder / "online.weights.h5")
+
     def save_policy(self, path: Path) -> None:
         self.policy.save(path)
 
     def load_policy(self, path: Path) -> None:
-        weights = keras.models.load_model(path, safe_mode=True).get_weights()
-        self.online.set_weights(weights)
+        load_model_weights(self.online, path)
+        weights = self.online.get_weights()
         self.target.set_weights(weights)
         self.policy.set_weights(weights)

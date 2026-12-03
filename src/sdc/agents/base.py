@@ -15,7 +15,7 @@ from sdc.sim import rewards
 # relabelling only has to overwrite these entries.
 WEIGHT_SLOTS = len(rewards.TERMS)
 
-# returns reward weights for a batch, shape (batch, 5)
+# returns reward weights for a batch, shape (batch, WEIGHT_SLOTS)
 WeightSampler = Callable[[int], np.ndarray]
 
 
@@ -63,6 +63,8 @@ class Agent(Protocol):
     def save_state(self, folder: Path, replay: bool = True) -> None: ...
 
     def load_state(self, folder: Path) -> None: ...
+
+    def warm_start(self, folder: Path) -> None: ...
 
     def save_policy(self, path: Path) -> None: ...
 

@@ -8,38 +8,39 @@ from sdc.sim import rewards
 from sdc.sim.env import EnvSettings
 from sdc.training.trainer import Trainer, TrainSettings
 
-WEIGHTS = np.array([1.0, 0.0, 0.0, 0.0, 0.0])  # progress only
+K = len(rewards.TERMS)  # reward weights sit at the end of the context
+WEIGHTS = np.eye(K)[0]  # progress only
 
 
 def fixed(n):
     return np.tile(WEIGHTS, (n, 1))
 
 
-def batch(n, obs=2, context=5, seed=0):
+def batch(n, obs=2, context=K, seed=0):
     rng = np.random.default_rng(seed)
     return Transitions(
         obs=rng.normal(size=(n, obs)).astype(np.float32),
         context=rng.normal(size=(n, context)).astype(np.float32),
         action=rng.integers(3, size=n),
-        terms=rng.normal(size=(n, 5)).astype(np.float32),
+        terms=rng.normal(size=(n, len(rewards.TERMS))).astype(np.float32),
         next_obs=rng.normal(size=(n, obs)).astype(np.float32),
         terminated=rng.random(n) < 0.1,
     )
 
 
 def test_relabel_swaps_the_weights_in_the_context():
-    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1]])
-    context = np.zeros((1, 8), np.float32)
-    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0]])
+    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1, 0.3, 0.05]])
+    context = np.zeros((1, 10), np.float32)
+    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     reward, new = relabel(context, terms, w)
     assert reward == pytest.approx([(1.0 - 1.0) / 4])
-    assert new[0, -5:] == pytest.approx([0.5, 0, 0.25, 0.25, 0])
+    assert new[0, -7:] == pytest.approx([0.5, 0, 0.25, 0.25, 0, 0, 0])
     assert (context == 0).all()  # the stored context isn't touched
     assert reward == pytest.approx(rewards.combine(terms, w))
 
 
 def test_replay_wraps_and_round_trips(tmp_path):
-    replay = Replay(capacity=10, obs_size=2, context_size=5)
+    replay = Replay(capacity=10, obs_size=2, context_size=K)
     for k in range(3):
         replay.add(batch(4, seed=k), np.full(4, 0.9, np.float32))
     assert replay.size == 10 and replay.next == 2
@@ -47,7 +48,7 @@ def test_replay_wraps_and_round_trips(tmp_path):
     assert replay.obs[[8, 9, 0, 1]] == pytest.approx(newest)
 
     replay.save(tmp_path / "r.npz")
-    small = Replay(capacity=4, obs_size=2, context_size=5)
+    small = Replay(capacity=4, obs_size=2, context_size=K)
     small.load(tmp_path / "r.npz")
     assert small.size == 4
     assert small.obs == pytest.approx(newest)  # keeps the newest
@@ -64,7 +65,7 @@ def chain_world(agent, episodes, length=3, rng=None):
             a = int(rng.integers(2))  # explore uniformly, learning is off-policy
             nxt = min(max(pos + (1 if a == 1 else -1), 0), length - 1)
             done = nxt == length - 1
-            terms = np.array([[float(done), 0, 0, 0, 0]], np.float32)
+            terms = np.array([[float(done), 0, 0, 0, 0, 0, 0]], np.float32)
             agent.add(
                 Transitions(
                     obs,
@@ -93,7 +94,7 @@ def test_ddqn_learns_discounted_values_on_a_chain():
         reward_scale=1.0,  # so the values are the plain discounted rewards
         average_decay=0.0,
     )
-    agent = DDQN(obs_size=3, context_size=5, actions=2, settings=s, seed=0)
+    agent = DDQN(obs_size=3, context_size=K, actions=2, settings=s, seed=0)
     chain_world(agent, episodes=300)
     for _ in range(1500):
         agent.update(fixed)
@@ -112,7 +113,7 @@ def test_n_step_sums_terms_and_stops_at_episode_ends():
     steps = []
     for k in range(3):
         b = batch(3, seed=k)
-        b.terms = np.full((3, 5), float(k + 1), np.float32)
+        b.terms = np.full((3, len(rewards.TERMS)), float(k + 1), np.float32)
         b.next_obs = np.full((3, 2), float(k + 1), np.float32)
         b.terminated = np.array([k == 1, False, False])  # car 0 crashes on the 2nd step
         b.truncated = np.array([False, k == 0, False])  # car 1 runs out of time on the 1st
@@ -128,7 +129,7 @@ def test_n_step_sums_terms_and_stops_at_episode_ends():
 
 
 def test_epsilon_decays_linearly():
-    agent = DDQN(2, 5, 3, DDQNSettings(epsilon_transitions=100, epsilon_end=0.1), seed=0)
+    agent = DDQN(2, K, 3, DDQNSettings(epsilon_transitions=100, epsilon_end=0.1), seed=0)
     assert agent.epsilon == 1.0
     agent.add(batch(50))
     assert agent.epsilon == pytest.approx(0.55)
@@ -138,23 +139,23 @@ def test_epsilon_decays_linearly():
 
 def test_state_and_policy_round_trip(tmp_path):
     s = DDQNSettings(batch_size=16, learning_starts=16, replay_size=100, hidden=(16,), n_step=1)
-    agent = DDQN(2, 5, 3, s, seed=0)
+    agent = DDQN(2, K, 3, s, seed=0)
     agent.add(batch(64))
     for _ in range(5):
         agent.update(fixed)
     agent.save_state(tmp_path / "state")
     agent.save_policy(tmp_path / "policy.keras")
 
-    other = DDQN(2, 5, 3, s, seed=1)
+    other = DDQN(2, K, 3, s, seed=1)
     other.load_state(tmp_path / "state")
     assert (other.transitions, other.updates, other.replay.size) == (64, 5, 64)
     for a, b in zip(agent.optimizer.variables, other.optimizer.variables, strict=True):
         assert np.array_equal(a.numpy(), b.numpy())
-    x = np.random.default_rng(0).normal(size=(8, 7)).astype(np.float32)
+    x = np.random.default_rng(0).normal(size=(8, 2 + K)).astype(np.float32)
     assert np.allclose(agent.online(x), other.online(x))
     assert np.allclose(agent.target(x), other.target(x))
 
-    viewer = DDQN(2, 5, 3, s, seed=2)
+    viewer = DDQN(2, K, 3, s, seed=2)
     viewer.load_policy(tmp_path / "policy.keras")
     assert np.allclose(agent.policy(x), viewer.policy(x))
 
@@ -166,14 +167,14 @@ def test_steps_in_one_call_match_single_steps():
     s = DDQNSettings(
         batch_size=16, learning_starts=16, replay_size=100, hidden=(16,), target_update=3
     )
-    one, many = DDQN(2, 5, 3, s, seed=0), DDQN(2, 5, 3, s, seed=0)
+    one, many = DDQN(2, K, 3, s, seed=0), DDQN(2, K, 3, s, seed=0)
     for agent in (one, many):
         agent.add(batch(64))
     singles = [one.update(fixed) for _ in range(4)]
     stats = many.update(fixed, steps=4)  # crosses a target copy after the third
     assert many.updates == 4
     assert stats["loss"] == pytest.approx(np.mean([r["loss"] for r in singles]), rel=1e-4)
-    x = np.random.default_rng(0).normal(size=(8, 7)).astype(np.float32)
+    x = np.random.default_rng(0).normal(size=(8, 2 + K)).astype(np.float32)
     assert np.allclose(one.online(x), many.online(x), atol=1e-5)
     assert np.allclose(one.target(x), many.target(x), atol=1e-5)
 
@@ -203,7 +204,7 @@ def test_average_trails_the_online_weights_and_is_what_acts(tmp_path):
     s = DDQNSettings(
         batch_size=16, learning_starts=16, replay_size=100, hidden=(16,), average_decay=0.9
     )
-    agent = DDQN(2, 5, 3, s, seed=0)
+    agent = DDQN(2, K, 3, s, seed=0)
     start = agent.online.get_weights()
     agent.add(batch(64))
     agent.update(fixed)
@@ -214,18 +215,18 @@ def test_average_trails_the_online_weights_and_is_what_acts(tmp_path):
     for _ in range(4):
         agent.update(fixed)
 
-    x = np.random.default_rng(0).normal(size=(8, 7)).astype(np.float32)
+    x = np.random.default_rng(0).normal(size=(8, 2 + K)).astype(np.float32)
     greedy = agent.policy(x).numpy().argmax(axis=1)
     assert agent.act(x[:, :2], x[:, 2:], deterministic=True).tolist() == greedy.tolist()
 
     agent.save_state(tmp_path / "state")
     agent.save_policy(tmp_path / "policy.keras")
-    other = DDQN(2, 5, 3, s, seed=1)
+    other = DDQN(2, K, 3, s, seed=1)
     other.load_state(tmp_path / "state")
     assert np.allclose(agent.policy(x), other.policy(x))
     assert np.allclose(agent.online(x), other.online(x))
 
-    plain = DDQN(2, 5, 3, DDQNSettings(batch_size=1, replay_size=1, hidden=(16,)), seed=2)
+    plain = DDQN(2, K, 3, DDQNSettings(batch_size=1, replay_size=1, hidden=(16,)), seed=2)
     plain.load_policy(tmp_path / "policy.keras")  # the saved policy is the average
     assert np.allclose(agent.policy(x), plain.online(x))
 
@@ -277,7 +278,7 @@ def test_replay_saves_oldest_first_after_wrapping(tmp_path):
                 np.full((1, 1), k),
                 np.zeros((1, 1)),
                 np.array([k]),
-                np.zeros((1, 5)),
+                np.zeros((1, len(rewards.TERMS))),
                 np.zeros((1, 1)),
                 np.zeros(1),
             ),

@@ -85,10 +85,15 @@ src/sdc/
   library/
     store.py           runs, episodes, checkpoints on disk
     recorder.py        captures episodes from the env
+  jax/                 the same pipeline on the GPU (section 10.7); mirrors the layout above
+    sim/               track, physics, collision, lidar, env: BatchedEnv in JAX, thousands of cars
+    agents/sac.py      SAC as pure functions, compiled with XLA
+    training/trainer.py  JaxTrainer: simulation and updates in one compiled loop
   cloud/
     protocol.py        message types, versions, sequence numbers
     client.py          laptop side: import runs, live session, tunnel/relay
     worker.py          single-file bootstrap that runs in the cloud
+    kaggle.py          pushes the worker as a Kaggle script, follows it, downloads the runs
   ui/
     app.py             SimulatorWindow (pyglet.window.Window)
     camera.py          world↔screen transform, zoom, pan, follow
@@ -327,9 +332,12 @@ Related research:
 Per agent step the environment returns the terms. The trainer combines them with the weights:
 
 ```
-φ = ( Δprogress,  v_forward / v_max,  1,  crashed,  drift_term )
-r = ( w_progress·φ1 + w_speed·φ2 − w_time·φ3 − w_crash·φ4 + w_drift·φ5 ) / Σ|w|
+φ = ( Δprogress,  v_forward / v_max,  1,  crashed,  drift_term,  jerk,  g_force )
+r = ( w_progress·φ1 + w_speed·φ2 − w_time·φ3 − w_crash·φ4 + w_drift·φ5 − w_jerk·φ6 − w_g·φ7 ) / Σ|w|
 ```
+
+- **Comfort terms.** `jerk` is |Δsteer| + |Δthrottle| per step (0 to 4). `g_force` is the g the passengers feel times the step length, from the body acceleration, capped at 2 g so a crash (the car stops in one step) doesn't read as a huge spike. Both default to weight 0. Evaluation reports `mean_g` and `jerk` (per second) next to laps, so comfort can be read without training on it.
+- **New terms are appended** to `rewards.TERMS`, never inserted. The reward weights are part of the model's context input, so a model trained before still sees the same leading columns. Loading and resuming such a model by widening its first layer with zero rows is being added on another branch.
 
 - `w_speed` defaults to 0, because progress already rewards speed along the track. When non-zero it is small: on its own it can pay for zig-zagging or scraping along walls.
 - **Stopping is never cheaper than crashing.** A stall ends the episode like a crash, but seconds later, and discounting shrinks a later penalty. Waiting n steps and then crashing costs `w_time·(1 − γⁿ)/(1 − γ) + γⁿ·w_crash`, which is at least `w_crash` exactly when `w_time ≥ w_crash·(1 − γ)`. The settings check enforces this; the defaults (crash 10, time 0.05, γ 0.995) sit on the boundary, so parking, idling and crashing all cost the same and only progress beats them. Our first runs used time 0.005 and the agent learned to park (62 of 64 evaluation episodes ended in a stall). Reward-weight sampling in Phase 9 must respect the same bound.
@@ -437,6 +445,21 @@ This already gives the full library experience: watch best, watch progress, repl
 
 As built: `sdc cloud <settings file> [--run name] [--commit ref]` prints the notebook line for a pushed commit (the worker's hash taken from that commit). `src/sdc/cloud/worker.py` checks its hash and the Python version, installs `sdc` at the commit, fetches the settings file from the repo at that commit, trains into `<output>/sdc-data`, and zips the run to `<output>/<run>.zip` for `sdc import`. Running the line again resumes the run. `--bench` first prints `sdc bench --train`: simulator transitions/s and SAC updates/s on the device TensorFlow picked. On this VPS (one ARM core per run): 8,500 simulator transitions/s against updates enough for ~120 transitions/s of training. The network updates are the bottleneck by about 70x, so a GPU pays off before the simulator needs to move to JAX.
 
+### 10.2b Kaggle in one command
+
+`sdc cloud <settings files...> --kaggle` pushes the worker as a Kaggle script and runs one settings file per GPU (two T4s). Example:
+
+```
+sdc cloud experiments/jax/race_gpu.json experiments/jax/race_disturbed.json --run race --run disturbed --kaggle --wait
+```
+
+- The script is the same hash-pinned worker (10.4), started with `--no-deps`: Kaggle's image (Python 3.13, JAX and TensorFlow preinstalled) only needs `sdc` itself, about 10 s.
+- Each run gets its own GPU. Live logs are prefixed with the run name.
+- `--seconds N` stops every run after N seconds, with a checkpoint, as a safety limit.
+- It **refuses to push while that kernel is queued or running.** Versions are never stacked, and the account allows 2 GPU sessions.
+- `--wait` follows the kernel, downloads the zips and imports them (`sdc import`). Without it, `kaggle kernels output <kernel>` fetches them later.
+- `--kernel` names the Kaggle kernel (default `sdc-<first run>`).
+
 ### 10.3 Step B: live
 
 The same worker, with a connection back to the app so episodes and stats stream in as they happen, and the app can pause, resume or stop the run.
@@ -501,6 +524,25 @@ JSON messages over WebSocket with TLS. Binary payloads (checkpoints, episode bat
 - **Data only:** the worker accepts settings, never code, and the app accepts data, never code. There is no pickle anywhere, and Keras models load with safe mode on.
 - **Relay token:** the relay route needs its own long-lived token on the laptop side, stored in a local `.env` (git-ignored). The route enforces size and rate limits.
 - **Pinned download:** `worker.py` comes from your own repo, pinned to a commit SHA and checked by hash, never from a moving branch or tag.
+
+### 10.7 Training on the GPU (JAX)
+
+The simulator and SAC are rewritten in JAX under `src/sdc/jax`, in the same layout as the package: `sim/{track,physics,collision,lidar,env}.py`, `agents/sac.py`, `training/trainer.py`. The NumPy env works out everything static (context size, parameters, outline samples), so the two stay in step. Settings get a `"jax": {...}` block (`cars`, `steps_per_call`, `final_learning_rate`); with it, `sdc train` uses `JaxTrainer`. The JAX env has the `sim` observation only: no obstacles, delays, randomisation or LiDAR sweep yet.
+
+- **Training runs end to end on the GPU**: thousands of cars, their steps and the SAC updates compiled together.
+- **Evaluation exports the actor to Keras** and scores it on the NumPy env. A model trained on Kaggle therefore loads and drives locally like any other.
+- **Throughput on a Kaggle T4:** about 4.5-7k transitions/s training (the simulator alone ~465k steps/s), against ~150-280/s on the CPU VPS. The network updates are still the cost, not the simulator.
+- **`jax.final_learning_rate`** decays the rate on a cosine from `sac.learning_rate` to this value. `None` keeps it constant.
+
+Findings (Kaggle, 10-minute runs, ~2.5M transitions, 4 evaluation tracks):
+
+- The steadiest recipe is batch 1024 with 1 update per 16 transitions.
+- The drift reward peaked at about 7.0 laps and degraded later, with crashes.
+- The race reward (progress 1, speed 0.5, time 0.05, crash 10, drift 0) reached 7.78 laps (lr 6e-4) and 7.86 (lr 3e-4), but noisy.
+- Race with lr 3e-4 decaying to 3e-5 held 0 crashes from ~1.3M transitions on: best 7.54 and 7.72 laps over 2 seeds, with 32 evaluation drives.
+- For scale: ideal laps with the real motor curve are about 8.23 on these tracks, and a pro driver gets 90-95% of that (7.4-7.8). The race recipe is in that range.
+
+Recipe: `experiments/jax/race_gpu.json`, race pay plus the comfort terms (jerk 0.3, g_force 2.0). Over 3 seeds comfort beat race pay alone: best laps 8.06 / 7.69 / 8.21 (mean 7.99) against 7.84 / 7.54 / 7.72 (mean 7.70), with about 40% less control jerk. Smooth inputs keep the car settled, so it carries more speed; the g felt stays the same. `race_disturbed.json` adds the mid-run disturbances.
 
 ## 11. Episode library
 
