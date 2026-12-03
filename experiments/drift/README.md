@@ -21,3 +21,8 @@ slip: it races at the edge of grip. `sac_drifter` passes 10° 4% of the time.
 `style_weight3.json` and `style_angle.json`: 400k-transition tests on the drifter car of two
 ways to get real slides: drift weight 3, or paying only for 10-35° of slip. They evaluate
 with 120 s drives (`eval_seconds`), past the 60 s lap ceiling.
+
+Results at 400k (both on SAC schema 1, which held a half-pulled handbrake at rest):
+`style_weight3` slides (15% of the time past 10°, 3% past 25°) but crashes on 60-80% of
+120 s drives; `style_angle` never passes 10°: paying only from 10° gives no gradient from the
+small slips a policy finds first. `style_weight3_v2` repeats the first on schema 2.

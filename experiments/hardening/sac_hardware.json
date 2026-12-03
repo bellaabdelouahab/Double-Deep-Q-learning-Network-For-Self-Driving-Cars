@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "transitions": 2000000,
+  "transitions": 500000,
   "seed": 0,
   "car": "red",
   "train_tracks": 32,
   "eval_tracks": 4,
   "eval_cars": 4,
-  "eval_every": 100000,
+  "eval_every": 50000,
   "checkpoint_every": 100000,
   "log_every": 10000,
   "keep_replay": false,
@@ -103,6 +103,7 @@
   },
   "algorithm": "sac",
   "sac": {
-    "schema": 1
-  }
+    "schema": 2
+  },
+  "eval_seconds": 120.0
 }
