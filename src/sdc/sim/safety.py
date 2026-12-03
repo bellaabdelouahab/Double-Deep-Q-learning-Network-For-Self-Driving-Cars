@@ -50,8 +50,9 @@ def guard(env: BatchedEnv, controls: Array, s: SafetySettings) -> tuple[Array, n
     p, v = env.params, np.maximum(env.state.vx, 0.0)
     decel = s.grip_share * min(p.max_brake, p.mu * GRAVITY)
     stop = v * s.latency + v**2 / (2 * decel) + s.margin
-    brake = (v > 0.3) & (clearance(env, s.corridor) < stop)
+    brake = clearance(env, s.corridor) < stop
     out = np.array(controls, dtype=np.float64, copy=True)
-    out[brake, 1] = -1.0
+    # moving: full brakes; stopped: no creeping on, though the policy may still back off
+    out[brake, 1] = np.where(v[brake] > 0.05, -1.0, np.minimum(out[brake, 1], 0.0))
     out[brake, 2] = 0.0  # a locked rear would lengthen the stop
     return out, brake

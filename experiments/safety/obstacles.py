@@ -32,9 +32,11 @@ def drive(agent, env, safety):
         out = env.step(controls)
         steps += 1
         if out.terminated[0] or out.truncated[0]:
-            crash = out.end[0] in (End.CRASH, End.SPIN, End.STALL)
+            hit = out.end[0] in (End.CRASH, End.SPIN)  # stopping short (a stall) is no crash
+            stopped = out.end[0] == End.STALL
             laps = out.episode_progress[0] / env.track.length
-            return laps, crash, out.episode_progress[0] / (steps * env.agent_dt), braked / steps
+            speed = out.episode_progress[0] / (steps * env.agent_dt)
+            return laps, hit, stopped, speed, braked / steps
         obs = out.obs
 
 
@@ -60,9 +62,10 @@ def main(folder: Path, count: int, seconds: float) -> None:
             for layout in range(LAYOUTS if n else 1):
                 env = BatchedEnv(car, track, laid, seed=100 * t + layout)
                 rows.append(drive(agent, env, safety))
-        laps, crash, speed, braked = np.mean(rows, axis=0)
+        laps, hit, stopped, speed, braked = np.mean(rows, axis=0)
         print(
-            f"{name:>22}: laps {laps:5.2f}  crashed {crash:4.0%}  speed {speed:4.2f}  "
+            f"{name:>22}: laps {laps:5.2f}  hit {hit:4.0%}  stopped {stopped:4.0%}  "
+            f"speed {speed:4.2f}  "
             f"safety braking {braked:4.1%}  ({len(rows)} drives)",
             flush=True,
         )

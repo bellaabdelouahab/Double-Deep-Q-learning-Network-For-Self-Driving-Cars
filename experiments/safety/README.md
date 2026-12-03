@@ -24,3 +24,19 @@ crashed. The hand-written rule stays a plain brake.
 
 `sac_obstacles` (run folder `sac_obstacles2`) uses SAC schema 2, where a neutral actor output
 leaves the handbrake off.
+
+**The brake works once it holds.** The first rule let go below 0.3 m/s, so the policy crept
+on into what it had stopped for. Holding forward throttle at zero while the path is blocked
+(reversing and steering still allowed) changes everything, same model, never trained with
+obstacles, 24 layouts:
+
+| | hit | stopped safely | laps |
+|---|---|---|---|
+| no safety | 100% | 0% | 0.41 |
+| safety, letting go at 0.3 m/s | 96% | 0% | 0.35 |
+| safety, holding | 8% | 92% | 0.22 |
+
+"Stopped" ends a drive as a stall, which training counts as a failure but on a road is the
+safe outcome. On clean tracks it also stops in half the drives: in tight corners the arc the
+car is on runs into the outer wall before the policy turns in. The rule needs the policy's
+own plan (or a few steps of look-ahead) to tell a corner from an obstacle.
