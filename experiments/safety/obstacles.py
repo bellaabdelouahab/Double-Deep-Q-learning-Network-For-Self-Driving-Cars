@@ -46,7 +46,7 @@ def main(folder: Path, count: int, seconds: float) -> None:
         cars=1, episode_seconds=seconds, random_start=False, both_directions=False
     )
     probe = BatchedEnv(car, tracks[0], env_s, seed=0)
-    agent = load_player(folder / "best.keras", probe.obs_size, probe.context_size)
+    agent = load_player(folder / "best.keras", probe.obs_size, probe.context_size, s.sac)
     for name, n, safety in (
         ("clean", 0, None),
         ("clean + safety", 0, SafetySettings()),
