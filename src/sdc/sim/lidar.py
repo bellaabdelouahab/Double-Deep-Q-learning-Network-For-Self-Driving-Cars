@@ -33,6 +33,7 @@ class LidarSettings(Settings):
     noise: float = 0.01  # standard deviation as a fraction of the distance
     dropout: float = 0.0  # chance a beam returns nothing (reads as max range)
     scan_hz: float = 10.0
+    sweep: bool = False  # beams fire one after another over the scan, as a spinning LiDAR's do
     mount: tuple[float, float] | None = None  # car frame; None = front centre of the car
 
     def validate(self) -> None:
@@ -68,15 +69,16 @@ def trace(
     angles: np.ndarray,
     max_range: float,
 ) -> np.ndarray:
-    """Distance along every beam to the first wall, shape (cars, beams)."""
+    """Distance along every beam to the first wall, shape (cars, beams); the origin and
+    heading are per beam, shape (cars, beams)."""
     out = np.empty((x.shape[0], angles.shape[0]))
     for i in range(x.shape[0]):
         for b in range(angles.shape[0]):
-            dx = math.cos(yaw[i] + angles[b])
-            dy = math.sin(yaw[i] + angles[b])
+            dx = math.cos(yaw[i, b] + angles[b])
+            dy = math.sin(yaw[i, b] + angles[b])
             t = 0.0
             for _ in range(MAX_STEPS):
-                d = sdf_at(sdf, ox, oy, res, x[i] + dx * t, y[i] + dy * t)
+                d = sdf_at(sdf, ox, oy, res, x[i, b] + dx * t, y[i, b] + dy * t)
                 if d <= HIT_TOLERANCE:
                     break
                 t += d
@@ -102,13 +104,22 @@ class Lidar:
     ) -> Array:
         """Distances in metres, shape (cars, beams). Pass `rng` to add noise and dropout;
         `noise` (cars,) replaces the setting's noise per car."""
-        c, s = np.cos(state.yaw), np.sin(state.yaw)
+        beams = len(self.angles)
+        # how long before the scan ends each beam fired; the first beam is the oldest
+        age = np.zeros(beams)
+        if self.settings.sweep:
+            age = (beams - 1 - np.arange(beams)) / beams / self.settings.scan_hz
+        c, s = np.cos(state.yaw)[:, None], np.sin(state.yaw)[:, None]
+        # where the car was then, rewound along its current motion
+        yaw = state.yaw[:, None] - state.yaw_rate[:, None] * age
+        x = state.x[:, None] - (state.vx[:, None] * c - state.vy[:, None] * s) * age
+        y = state.y[:, None] - (state.vx[:, None] * s + state.vy[:, None] * c) * age
         mx, my = self.mount
-        x = state.x + c * mx - s * my
-        y = state.y + s * mx + c * my
+        c, s = np.cos(yaw), np.sin(yaw)
+        x, y = x + c * mx - s * my, y + s * mx + c * my
         ox, oy = track.origin
         r = self.settings.max_range
-        d = trace(track.sdf, ox, oy, track.resolution, x, y, state.yaw, self.angles, r)
+        d = trace(track.sdf, ox, oy, track.resolution, x, y, yaw, self.angles, r)
         if rng is not None:
             sigma = self.settings.noise if noise is None else np.asarray(noise)[:, None]
             if np.any(sigma > 0):
