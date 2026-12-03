@@ -341,3 +341,14 @@ def test_rear_drive_oversteers_and_front_drive_understeers_on_power():
     front = corner(dataclasses.replace(p, drive_front=1.0), 0.6, 1.0, 0.0, 200, v0=3.0)
     assert rear[:, 2].max() > 30 > front[:, 2].max()  # the driven rear axle lets go
     assert front[-1, 1] < 0.6 * rear[-1, 1]  # the driven front axle pushes wide
+
+
+def test_the_rear_encoder_sees_wheelspin_on_low_grip():
+    p = Car.builtin().params()
+    for mu, spins in ((1.0, False), (0.5, True)):
+        st = CarState.zeros(1)
+        st.vx[:] = 3.0
+        packed = drift_params(dataclasses.replace(p, mu=mu), 1.5)
+        for _ in range(60):
+            step_drift(st, Controls(np.zeros(1), np.ones(1), np.zeros(1)), packed, 0.005)
+        assert (st.wheel[0] > 1.2 * st.vx[0]) == spins
