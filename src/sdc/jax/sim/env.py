@@ -29,10 +29,12 @@ from sdc.sim.env import (
     End,
     EnvSettings,
     motion_inputs,
+    seen_part,
+    seen_size,
 )
 from sdc.sim.gates import FAR, SIGNAL_RANGE, START_CLEAR
 from sdc.sim.lidar import beam_angles
-from sdc.sim.obstacles import SENSE_RANGE, WALK_SCALE
+from sdc.sim.obstacles import DANGER_MARGIN, REACT, SENSE_RANGE, WALK_SCALE
 from sdc.sim.physics import GRAVITY, STOP_SPEED, drift_params, grip_params
 from sdc.sim.track import Track
 
@@ -249,6 +251,25 @@ class JaxEnv:
             )
         return vals
 
+    def danger(self, c: Cars) -> jax.Array:
+        """`obstacles.danger_term`: 1 where a person could get in the car's way before it
+        stops."""
+        if not self.k_obs:
+            return jnp.zeros(self.n)
+        p = self.params
+        v = jnp.maximum(c.vx, 0.0)
+        stop = v * REACT + v**2 / (2 * p.max_brake)
+        t = REACT + v / p.max_brake
+        ex = c.discs[..., 0] - c.x[:, None]
+        ey = c.discs[..., 1] - c.y[:, None]
+        cs, sn = jnp.cos(c.yaw)[:, None], jnp.sin(c.yaw)[:, None]
+        fwd, left = cs * ex + sn * ey, -sn * ex + cs * ey
+        r = c.discs[..., 2]
+        reach = jnp.hypot(c.disc_v[..., 0], c.disc_v[..., 1]) * t[:, None]
+        ahead = (fwd > 0) & (fwd < p.length / 2 + stop[:, None] + r + DANGER_MARGIN)
+        beside = jnp.abs(left) < p.width / 2 + r + reach + DANGER_MARGIN
+        return (ahead & beside & (r > 0)).any(axis=1).astype(c.x.dtype)
+
     def gate_phases(self, c: Cars, key: jax.Array) -> jax.Array:
         """Random starting points of the gates' cycles; a gate where a car starts is just
         opening."""
@@ -258,12 +279,16 @@ class JaxEnv:
         return jnp.where(d.min(axis=2) < START_CLEAR, 0.0, phase)
 
     def remember(self, c: Cars, obs: jax.Array) -> Cars:
-        """`obs` becomes the newest memory (`EnvSettings.memory`)."""
-        if not self.settings.memory:
-            return c
-        b = self.settings.lidar.beams
-        felt = obs[:, None, b : b + FELT]
-        return c._replace(history=jnp.concatenate([felt, c.history[:, :-1]], axis=1))
+        """`obs` becomes the newest memory (`EnvSettings.memory` and `seen_memory`)."""
+        s = self.settings
+        if s.memory:
+            b = s.lidar.beams
+            felt = obs[:, None, b : b + FELT]
+            c = c._replace(history=jnp.concatenate([felt, c.history[:, :-1]], axis=1))
+        if s.seen_memory:
+            now = seen_part(s, obs, jnp.concatenate)[:, None]
+            c = c._replace(seen=jnp.concatenate([now, c.seen[:, :-1]], axis=1))
+        return c
 
     def observe(self, c: Cars, key: jax.Array) -> jax.Array:
         """`BatchedEnv._observe` for the "sim" observation."""
@@ -293,6 +318,8 @@ class JaxEnv:
             parts.append(self.sensed(c))
         if s.memory:
             parts.append(c.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
+        if s.seen_memory:
+            parts.append(c.seen[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = jnp.concatenate(parts, axis=1)
         obs = jnp.clip(obs, -OBS_LIMIT, OBS_LIMIT).astype(jnp.float32)
         if self.disturbed:  # sensor dropout
@@ -405,7 +432,8 @@ class JaxEnv:
             track=track, segment=seg, s=arc, lateral=lat, direction=direction,
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
-            history=jnp.zeros_like(c.history), discs=c.discs, disc_v=c.disc_v,
+            history=jnp.zeros_like(c.history), seen=jnp.zeros_like(c.seen),
+            discs=c.discs, disc_v=c.disc_v,
             disc_pause=c.disc_pause,
             gate_phase=c.gate_phase,
             # a key of its own, so the draws above stay what they were without disturbances
@@ -420,7 +448,7 @@ class JaxEnv:
     # --- public ---
 
     def reset(self, key: jax.Array) -> tuple[Cars, jax.Array]:
-        n, beams = self.n, self.settings.lidar.beams
+        s, n, beams = self.settings, self.n, self.settings.lidar.beams
         zero = jnp.zeros(n)
         blank = Cars(
             *(zero for _ in range(11)), track=jnp.zeros(n, jnp.int32),
@@ -428,6 +456,7 @@ class JaxEnv:
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros((n, beams)), controls=jnp.zeros((n, 3)),
             history=jnp.zeros((n, self.settings.memory * self.settings.memory_every, FELT)),
+            seen=jnp.zeros((n, s.seen_memory * s.memory_every, seen_size(s))),
             discs=jnp.zeros((n, self.k_obs, 3)), disc_v=jnp.zeros((n, self.k_obs, 2)),
             disc_pause=jnp.zeros((n, self.k_obs)),
             gate_phase=jnp.zeros((n, self.tracks.gate_s.shape[1])),
@@ -495,6 +524,7 @@ class JaxEnv:
             stall_time=jnp.where(gained, 0.0, c.stall_time + self.agent_dt),
             steps=c.steps + 1,
         )  # fmt: skip
+        danger = self.danger(c)
         if self.k_obs:  # a new layout now and then, so none is learnt by heart
             c = self.relay(c, c.steps % self.relay_every == 0, jax.random.fold_in(key, 7))
 
@@ -514,7 +544,16 @@ class JaxEnv:
         drift = d.cap * controlled * jnp.maximum(c.vx, 0.0) * self.agent_dt
         drift = jnp.where((progress > 0) & (c.vx > s.blend_speed) & s.drift, drift, 0.0)
         terms = jnp.stack(
-            [progress, c.vx / p.max_speed, jnp.ones(self.n), crash | spin | stall, drift, jerk, g],
+            [
+                progress,
+                c.vx / p.max_speed,
+                jnp.ones(self.n),
+                crash | spin | stall,
+                drift,
+                jerk,
+                g,
+                danger * self.agent_dt,
+            ],
             axis=1,
         )
         k1, k2, k3, k4 = jax.random.split(key, 4)

@@ -54,7 +54,8 @@ def test_each_car_steps_with_its_own_physics():
 def test_context_follows_each_car():
     e = env(3)
     w = np.array(
-        [[1, 0, 0.05, 10, 0, 0, 0], [2, 1, 0.1, 10, 2, 0, 0], [1, 0, 0.05, 10, 1, 0, 0]], float
+        [[1, 0, 0.05, 10, 0, 0, 0, 0], [2, 1, 0.1, 10, 2, 0, 0, 0], [1, 0, 0.05, 10, 1, 0, 0, 0]],
+        float,
     )
     e.sampler = lambda rng, k: (w[:k], np.array([False, True, True])[:k])
     e.reset()
@@ -70,13 +71,13 @@ def test_context_follows_each_car():
 
 
 def test_nan_rows_keep_the_weights_they_were_driven_with():
-    context = np.zeros((2, 7), np.float32)
-    context[:, -7:] = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]
-    terms = np.array([[1.0, 0, 1, 0, 0, 0, 0], [1.0, 0, 1, 0, 0, 0, 0]])
-    fresh = np.array([[np.nan] * 7, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]])
+    context = np.zeros((2, 8), np.float32)
+    context[:, -8:] = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]
+    terms = np.array([[1.0, 0, 1, 0, 0, 0, 0, 0], [1.0, 0, 1, 0, 0, 0, 0, 0]])
+    fresh = np.array([[np.nan] * 8, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
     reward, new = relabel(context, terms, fresh)
-    assert reward[0] == pytest.approx(0.5) and new[0, -7:] == pytest.approx(context[0, -7:])
-    assert new[1, -7:] == pytest.approx([0, 0, 0, 0.5, 0.5, 0, 0])
+    assert reward[0] == pytest.approx(0.5) and new[0, -8:] == pytest.approx(context[0, -8:])
+    assert new[1, -8:] == pytest.approx([0, 0, 0, 0.5, 0.5, 0, 0, 0])
 
 
 def test_sampled_weights_never_make_stopping_cheaper():
@@ -116,7 +117,7 @@ def test_trainer_moves_through_the_stages_and_resumes(tmp_path):
         keep_episodes=False,
         env=EnvSettings(cars=4, episode_seconds=3.0),
         sac=SACSettings(learning_starts=200, batch_size=32, replay_size=4000, hidden=(16,)),
-        generalist=GeneralistSettings(enabled=True, advance_laps=0.0),
+        generalist=GeneralistSettings(enabled=True, advance_laps=-1.0),  # every eval advances
     )
     trainer = Trainer(tmp_path / "run", settings)
     trainer.run()

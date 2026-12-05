@@ -6,6 +6,8 @@ import math
 import numpy as np
 import pytest
 
+from sdc.sim import rewards
+
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
@@ -51,6 +53,7 @@ def as_cars(ref: BatchedEnv) -> Cars:
         gain=jnp.asarray(ref.gain, jnp.float32),
         hidden=jnp.asarray(ref.hidden),
         history=jnp.asarray(ref.history),
+        seen=jnp.asarray(ref.seen),
         discs=jnp.asarray(np.broadcast_to(ref.discs, (ref.n, *ref.discs.shape)), jnp.float32),
         disc_v=jnp.asarray(
             np.broadcast_to(ref.disc_velocity, (ref.n, *ref.disc_velocity.shape)), jnp.float32
@@ -228,7 +231,7 @@ def test_relabel_matches_the_numpy_one() -> None:
     context = np.hstack(
         [rng.standard_normal((8, 5)), driven / np.abs(driven).sum(1, keepdims=True)]
     ).astype(np.float32)
-    terms = rng.standard_normal((8, 7)).astype(np.float32)
+    terms = rng.standard_normal((8, len(rewards.TERMS))).astype(np.float32)
     weights = np.array(generalist.sample_weights(g, 0.99, jax.random.key(1), 8))
     weights[::2] = np.nan  # these keep the weights they were driven with
     want_reward, want_context = numpy_relabel(context, terms, weights)
@@ -529,7 +532,8 @@ def test_memory_is_past_observations() -> None:
 def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, curb: float) -> None:
     """With `wait_distance` people wait for the car; the NumPy env's for any of its cars, the
     JAX env's for their own, so that is checked with one car. With `curb_seconds` they rest
-    on the kerb between crossings, and (that case) the car is told where the nearest are."""
+    on the kerb between crossings, and (that case) the car is told where the nearest are and
+    remembers what it saw."""
     from sdc.jax.sim.env import FAR
     from sdc.sim.obstacles import ObstacleSettings
 
@@ -547,6 +551,7 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
             curb_seconds=curb,
             sense=3 if curb else 0,
         ),
+        seen_memory=2 if curb else 0,
     )
     track = TrackPool(2, seed=3).tracks[1]
     car = Car.builtin("drifter")
@@ -570,7 +575,7 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
 
     rng = np.random.default_rng(0)
     beams = s.lidar.beams
-    crashed = seen = 0
+    crashed = seen = dangerous = 0
     for k in range(150):
         a = np.column_stack([rng.uniform(-1, 1, n), rng.uniform(-0.3, 1, n), np.zeros(n)])
         cars, out = step(synced(), jnp.asarray(a, jnp.float32), jax.random.key(k))
@@ -586,10 +591,14 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
         boundary = np.asarray(cars.segment) != ref.segment
         obs[boundary, beams + 6] = r.obs[boundary, beams + 6]
         assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
+        danger = np.asarray(out.terms)[:, rewards.DANGER]
+        assert danger[live] == pytest.approx(r.terms[live, rewards.DANGER])
+        dangerous += int((r.terms[:, rewards.DANGER] > 0).sum())
         if curb:  # someone in range, now and then
             seen += int((r.obs[:, -1] < 1).sum())
     assert crashed > 0 or wait > 0
     assert seen > 0 or not curb
+    assert dangerous > 0
 
 
 def test_gates_open_and_close_like_the_numpy_env() -> None:

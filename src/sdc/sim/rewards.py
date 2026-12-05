@@ -16,8 +16,8 @@ from sdc.sim.physics import GRAVITY
 
 # New terms go at the end with weight 0 by default: the context then starts with exactly what
 # an older model was trained on, so `context_for` can hand it just those columns
-TERMS = ("progress", "speed", "time", "crash", "drift", "jerk", "g_force")
-PROGRESS, SPEED, TIME, CRASH, DRIFT, JERK, G_FORCE = range(len(TERMS))
+TERMS = ("progress", "speed", "time", "crash", "drift", "jerk", "g_force", "danger")
+PROGRESS, SPEED, TIME, CRASH, DRIFT, JERK, G_FORCE, DANGER = range(len(TERMS))
 G_LIMIT = 2.0  # g; a crash stops the car in one step, which would read as a huge spike
 
 
@@ -33,6 +33,9 @@ class RewardWeights(Settings):
     # comfort: how hard the controls change, and the g-forces the passengers feel
     jerk: float = 0.0
     g_force: float = 0.0
+    # seconds spent where a person could step into the car's path before it can stop
+    # (obstacles.danger_term); being merely near people costs nothing
+    danger: float = 0.0
 
     def validate(self) -> None:
         if min(self.vector()) < 0:
@@ -43,7 +46,16 @@ class RewardWeights(Settings):
     def vector(self) -> Array:
         """Weights with the sign each term enters the reward with."""
         return np.array(
-            [self.progress, self.speed, self.time, self.crash, self.drift, self.jerk, self.g_force]
+            [
+                self.progress,
+                self.speed,
+                self.time,
+                self.crash,
+                self.drift,
+                self.jerk,
+                self.g_force,
+                self.danger,
+            ]
         )
 
     def check_discount(self, gamma: float) -> None:
@@ -62,7 +74,7 @@ class RewardWeights(Settings):
             )
 
 
-SIGNS = np.array([1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0])
+SIGNS = np.array([1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0])
 
 
 def combine(terms: Array, weights: Array) -> Array:

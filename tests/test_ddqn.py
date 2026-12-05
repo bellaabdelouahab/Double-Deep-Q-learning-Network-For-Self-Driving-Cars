@@ -29,12 +29,12 @@ def batch(n, obs=2, context=K, seed=0):
 
 
 def test_relabel_swaps_the_weights_in_the_context():
-    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1, 0.3, 0.05]])
-    context = np.zeros((1, 10), np.float32)
-    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
+    terms = np.array([[0.5, 0.2, 1.0, 0.0, 0.1, 0.3, 0.05, 0.0]])
+    context = np.zeros((1, 11), np.float32)
+    w = np.array([[2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
     reward, new = relabel(context, terms, w)
     assert reward == pytest.approx([(1.0 - 1.0) / 4])
-    assert new[0, -7:] == pytest.approx([0.5, 0, 0.25, 0.25, 0, 0, 0])
+    assert new[0, -8:] == pytest.approx([0.5, 0, 0.25, 0.25, 0, 0, 0, 0])
     assert (context == 0).all()  # the stored context isn't touched
     assert reward == pytest.approx(rewards.combine(terms, w))
 
@@ -65,7 +65,7 @@ def chain_world(agent, episodes, length=3, rng=None):
             a = int(rng.integers(2))  # explore uniformly, learning is off-policy
             nxt = min(max(pos + (1 if a == 1 else -1), 0), length - 1)
             done = nxt == length - 1
-            terms = np.array([[float(done), 0, 0, 0, 0, 0, 0]], np.float32)
+            terms = np.array([[float(done), 0, 0, 0, 0, 0, 0, 0]], np.float32)
             agent.add(
                 Transitions(
                     obs,

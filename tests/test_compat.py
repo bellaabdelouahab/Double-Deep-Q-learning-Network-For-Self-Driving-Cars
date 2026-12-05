@@ -15,7 +15,7 @@ from sdc.sim import rewards
 from sdc.sim.env import DISCRETE_ACTIONS, EnvSettings
 from sdc.training.trainer import Trainer, TrainSettings
 
-OBS = 3
+OBS = 4  # not OBS + NEW + 3 == 16, the hidden width, or kernels share a shape
 NEW = 2 + len(rewards.TERMS)  # car part, drift flag, weights
 OLD = NEW - 2  # before jerk and g_force
 

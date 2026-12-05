@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 
@@ -26,6 +26,7 @@ from sdc.sim.obstacles import (
     PERSON,
     ObstacleSettings,
     across,
+    danger_term,
     headings,
     lay_obstacles,
     sensed,
@@ -76,7 +77,25 @@ def extra_inputs(s: EnvSettings) -> int:
     nearest people, then memory."""
     gate = gates.SIGNAL if s.gates.per_10m > 0 and s.gates.signal else 0
     people = PERSON * s.obstacles.sense if s.obstacles.per_10m > 0 else 0
-    return len(s.surface_ahead) + gate + people + FELT * s.memory
+    return len(s.surface_ahead) + gate + people + FELT * s.memory + seen_size(s) * s.seen_memory
+
+
+def seen_size(s: EnvSettings) -> int:
+    """What `seen_memory` keeps of each past observation: the LiDAR scan and the nearest people."""
+    people = PERSON * s.obstacles.sense if s.obstacles.per_10m > 0 else 0
+    return s.lidar.beams + people
+
+
+def seen_part(s: EnvSettings, obs: Any, concatenate: Any = np.concatenate) -> Any:
+    """The (cars, seen_size) columns of `obs` that `seen_memory` keeps: scan, then people.
+    `concatenate` is numpy's or jax.numpy's."""
+    b = s.lidar.beams
+    people = seen_size(s) - b
+    if not people:
+        return obs[:, :b]
+    gate = gates.SIGNAL if s.gates.per_10m > 0 and s.gates.signal else 0
+    start = b + 8 + len(s.surface_ahead) + gate  # the "sim" observation's own come first
+    return concatenate([obs[:, :b], obs[:, start : start + people]], axis=1)
 
 
 def motion_inputs(s: EnvSettings) -> int:
@@ -230,6 +249,10 @@ class EnvSettings(Settings):
     # a moment ago, so it can tell it is sliding more than it steers
     memory: int = 0
     memory_every: int = 2
+    # past LiDAR scans and sensed people, the same `memory_every` steps apart, newest first:
+    # what the car saw a moment ago, so it can tell where things are moving and remember what
+    # just went out of sight
+    seen_memory: int = 0
     lidar: LidarSettings = field(default_factory=LidarSettings)
     rewards: RewardWeights = field(default_factory=RewardWeights)
     drift_reward: DriftSettings = field(default_factory=DriftSettings)
@@ -248,9 +271,11 @@ class EnvSettings(Settings):
             raise SettingsError("episode_seconds and stall_seconds must be positive")
         if self.action_delay < 0 or self.observation_delay < 0 or self.motion_noise < 0:
             raise SettingsError("delays and motion_noise can't be negative")
-        if self.memory < 0 or self.memory_every < 1:
+        if self.memory < 0 or self.seen_memory < 0 or self.memory_every < 1:
             raise SettingsError("memory can't be negative and memory_every must be at least 1")
-        if (self.memory or self.surface_ahead or self.gates.per_10m) and self.observation != "sim":
+        if (
+            self.memory or self.seen_memory or self.surface_ahead or self.gates.per_10m
+        ) and self.observation != "sim":
             raise SettingsError("surface_ahead, gates and memory are for the 'sim' observation")
 
     @property
@@ -467,6 +492,10 @@ class BatchedEnv:
         self._last_v[:] = np.column_stack([st.vx, st.vy])
 
         progress = self._update_progress()
+        danger = danger_term(
+            self.discs, self.disc_velocity, st.x, st.y, st.yaw, st.vx, p.length, p.width,
+            p.max_brake,
+        )  # fmt: skip
         self.steps += 1
         self.agent_steps += 1
         o = s.obstacles
@@ -506,6 +535,7 @@ class BatchedEnv:
         )
         terms[:, rewards.JERK] = jerk
         terms[:, rewards.G_FORCE] = rewards.g_force_term(self.accel, self.agent_dt)
+        terms[:, rewards.DANGER] = danger * self.agent_dt
         reward = rewards.combine(terms, self.car_weights)
 
         self._observe(scan_mask=(self.steps % self.scan_every == 0))
@@ -544,6 +574,8 @@ class BatchedEnv:
         self.last_controls = np.zeros((n, 3))
         # the felt readings of past observations, newest first (`memory`)
         self.history = np.zeros((n, s.memory * s.memory_every, FELT), dtype=np.float32)
+        # what it saw, the same way (`seen_memory`)
+        self.seen = np.zeros((n, s.seen_memory * s.memory_every, seen_size(s)), np.float32)
         self.accel: Array = np.zeros((n, 2))  # forward and sideways, m/s², car frame
         self._last_v: Array = np.zeros((n, 2))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
@@ -593,6 +625,7 @@ class BatchedEnv:
         self.steps[mask] = 0
         self.last_controls[mask] = 0.0
         self.history[mask] = 0.0
+        self.seen[mask] = 0.0
         self.accel[mask] = 0.0
         # a scenario may start a car moving: that isn't an acceleration the IMU feels
         self._last_v[mask] = np.column_stack([self.state.vx[mask], self.state.vy[mask]])
@@ -726,6 +759,8 @@ class BatchedEnv:
             )
         if s.memory:
             parts.append(self.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
+        if s.seen_memory:
+            parts.append(self.seen[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
         if self.disturbances.active:  # sensor dropout
             dark = self.hidden & (self.steps >= self.disturb_at[:, HIDDEN])[:, None]
@@ -734,6 +769,10 @@ class BatchedEnv:
             keep = np.ones(self.n, bool) if rows is None else rows
             felt = obs[:, s.lidar.beams : s.lidar.beams + FELT]
             self.history[keep] = np.concatenate([felt[keep, None], self.history[keep, :-1]], axis=1)
+        if s.seen_memory:
+            keep = np.ones(self.n, bool) if rows is None else rows
+            now = seen_part(s, obs)
+            self.seen[keep] = np.concatenate([now[keep, None], self.seen[keep, :-1]], axis=1)
         if rows is None:
             self._obs.append(obs)
         return obs

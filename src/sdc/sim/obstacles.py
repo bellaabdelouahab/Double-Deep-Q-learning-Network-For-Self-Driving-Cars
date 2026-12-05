@@ -88,6 +88,35 @@ def sensed(discs: Array, velocity: Array, x: Array, y: Array, yaw: Array, count:
     return out
 
 
+REACT = 0.2  # seconds before the brakes bite, as RSS's response time
+DANGER_MARGIN = 0.1  # metres
+
+
+def danger_term(
+    discs: Array, velocity: Array, x: Array, y: Array, yaw: Array, vx: Array,
+    length: float, width: float, brake: float,
+) -> Array:  # fmt: skip
+    """1 for each car a person could reach the path of before the car can stop, else 0 (after
+    Responsibility-Sensitive Safety, Shalev-Shwartz et al. 2017): the car's stopping distance
+    ahead, widened on each side by how far the person walks in the time it takes to stop.
+    Being near people who can't get in the way costs nothing."""
+    n = len(x)
+    if len(discs) == 0:
+        return np.zeros(n)
+    v = np.maximum(vx, 0.0)
+    stop = v * REACT + v**2 / (2 * brake)  # (n,)
+    t = REACT + v / brake
+    ex = discs[None, :, 0] - x[:, None]
+    ey = discs[None, :, 1] - y[:, None]
+    c, s = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+    fwd, left = c * ex + s * ey, -s * ex + c * ey
+    r = discs[None, :, 2]
+    reach = np.hypot(velocity[:, 0], velocity[:, 1])[None] * t[:, None]
+    ahead = (fwd > 0) & (fwd < length / 2 + stop[:, None] + r + DANGER_MARGIN)
+    beside = np.abs(left) < width / 2 + r + reach + DANGER_MARGIN
+    return ((ahead & beside & (r > 0)).any(axis=1)).astype(np.float64)
+
+
 def lay_obstacles(
     track: Track,
     count: int,

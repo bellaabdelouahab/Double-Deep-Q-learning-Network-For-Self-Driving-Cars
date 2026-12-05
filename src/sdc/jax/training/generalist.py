@@ -22,7 +22,7 @@ def jax_stage(stage: int) -> int:
 
 def sample_weights(s: GeneralistSettings, gamma: float, key: jax.Array, k: int) -> jax.Array:
     """`context.sample_weights`: (k, len(TERMS)) weights in the order of rewards.TERMS."""
-    keys = iter(jax.random.split(key, 7))
+    keys = iter(jax.random.split(key, 8))
 
     def draw(lo_hi: tuple[float, float]) -> jax.Array:
         return jax.random.uniform(next(keys), (k,), minval=lo_hi[0], maxval=lo_hi[1])
@@ -30,7 +30,7 @@ def sample_weights(s: GeneralistSettings, gamma: float, key: jax.Array, k: int) 
     crash = draw(s.crash)
     time = crash * (1 - gamma) * draw(s.time_factor)
     columns = [draw(s.progress), draw(s.speed), time, crash, draw(s.drift), draw(s.jerk)]
-    return jnp.stack([*columns, draw(s.g_force)], axis=1)
+    return jnp.stack([*columns, draw(s.g_force), draw(s.danger)], axis=1)
 
 
 def combine(terms: jax.Array, weights: jax.Array) -> jax.Array:

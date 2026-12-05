@@ -44,6 +44,7 @@ class Cars(NamedTuple):
     gain: jax.Array  # (cars, 2) steering, throttle
     hidden: jax.Array  # (cars, obs_size) bool
     history: jax.Array  # (cars, memory * memory_every, FELT) past felt readings, newest first
+    seen: jax.Array  # (cars, seen_memory * memory_every, seen_size) past scans and people
     discs: jax.Array  # (cars, K, 3) each car's obstacles: x, y, radius; unused: radius 0, far
     disc_v: jax.Array  # (cars, K, 2) their velocities
     disc_pause: jax.Array  # (cars, K) seconds each crossing walker still stays on the kerb

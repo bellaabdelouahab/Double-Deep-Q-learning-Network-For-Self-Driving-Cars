@@ -36,6 +36,7 @@ class GeneralistSettings(Settings):
     drift: tuple[float, float] = (0.0, 2.0)
     jerk: tuple[float, float] = (0.0, 0.0)  # comfort, off unless widened
     g_force: tuple[float, float] = (0.0, 0.0)
+    danger: tuple[float, float] = (0.0, 0.0)  # off unless widened
     # time is drawn as crash x (1 - gamma) x this, so stopping never beats crashing (9.1)
     time_factor: tuple[float, float] = (1.0, 2.0)
 
@@ -44,7 +45,16 @@ class GeneralistSettings(Settings):
             raise SettingsError(f"start_stage must be 0 to {len(STAGES) - 1}")
         if not (0 <= self.drift_share <= 1 and 0 <= self.relabel_share <= 1):
             raise SettingsError("drift_share and relabel_share must be in [0, 1]")
-        for name in ("progress", "speed", "crash", "drift", "jerk", "g_force", "time_factor"):
+        for name in (
+            "progress",
+            "speed",
+            "crash",
+            "drift",
+            "jerk",
+            "g_force",
+            "danger",
+            "time_factor",
+        ):
             lo, hi = getattr(self, name)
             if not 0 <= lo <= hi:
                 raise SettingsError(f"{name} range must be 0 <= low <= high")
@@ -63,7 +73,16 @@ def sample_weights(s: GeneralistSettings, gamma: float, rng: np.random.Generator
     crash = draw(s.crash)
     time = crash * (1 - gamma) * draw(s.time_factor)
     return np.column_stack(
-        [draw(s.progress), draw(s.speed), time, crash, draw(s.drift), draw(s.jerk), draw(s.g_force)]
+        [
+            draw(s.progress),
+            draw(s.speed),
+            time,
+            crash,
+            draw(s.drift),
+            draw(s.jerk),
+            draw(s.g_force),
+            draw(s.danger),
+        ]
     )
 
 
