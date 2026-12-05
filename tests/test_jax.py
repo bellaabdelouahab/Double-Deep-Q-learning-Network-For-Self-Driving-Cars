@@ -522,23 +522,31 @@ def test_memory_is_past_observations() -> None:
     assert now[:, b + 14 : b + 20] == pytest.approx(seen[-5][:, b : b + 6])  # 4 steps ago
 
 
-def test_sees_and_hits_walking_people_like_the_numpy_env() -> None:
+@pytest.mark.parametrize("n,wait", [(8, 0.0), (1, 0.8)])
+def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float) -> None:
+    """With `wait_distance` people wait for the car; the NumPy env's for any of its cars, the
+    JAX env's for their own, so that is checked with one car."""
     from sdc.jax.sim.env import FAR
     from sdc.sim.obstacles import ObstacleSettings
 
     s = EnvSettings(
-        cars=8,
+        cars=n,
         drift=True,
         lidar=LidarSettings(noise=0.0),
         obstacles=ObstacleSettings(
-            per_10m=3.0, speed=(0.5, 1.0), crossing=True, every_seconds=1000.0, clear=1.0
+            per_10m=3.0,
+            speed=(0.5, 1.0),
+            crossing=True,
+            every_seconds=1000.0,
+            clear=1.0,
+            wait_distance=wait,
         ),
     )
     track = TrackPool(2, seed=3).tracks[1]
     car = Car.builtin("drifter")
     ref = BatchedEnv(car, track, s, seed=1)
     ref.reset(track=track)
-    env = JaxEnv(car, [track], s, 8)
+    env = JaxEnv(car, [track], s, n)
     assert len(ref.discs) > 0 and env.k_obs >= len(ref.discs)
     step = jax.jit(env.step)
 
@@ -548,29 +556,29 @@ def test_sees_and_hits_walking_people_like_the_numpy_env() -> None:
         discs = np.r_[ref.discs, np.tile([FAR, FAR, 0.0], (pad, 1))]
         v = np.r_[ref.disc_velocity, np.zeros((pad, 2))]
         return c._replace(
-            discs=jnp.asarray(np.broadcast_to(discs, (8, *discs.shape)), jnp.float32),
-            disc_v=jnp.asarray(np.broadcast_to(v, (8, *v.shape)), jnp.float32),
+            discs=jnp.asarray(np.broadcast_to(discs, (n, *discs.shape)), jnp.float32),
+            disc_v=jnp.asarray(np.broadcast_to(v, (n, *v.shape)), jnp.float32),
         )
 
     rng = np.random.default_rng(0)
     beams = s.lidar.beams
     crashed = 0
     for k in range(150):
-        a = np.column_stack([rng.uniform(-1, 1, 8), rng.uniform(-0.3, 1, 8), np.zeros(8)])
+        a = np.column_stack([rng.uniform(-1, 1, n), rng.uniform(-0.3, 1, n), np.zeros(n)])
         cars, out = step(synced(), jnp.asarray(a, jnp.float32), jax.random.key(k))
         r = ref.step(a)
         assert np.asarray(out.end) == pytest.approx(r.end)
         crashed += int((r.end == 1).sum())
         live = ~(r.terminated | r.truncated)
         # the people walk the same way in both (a car starting over gets new ones)
-        n = len(ref.discs)
+        m = len(ref.discs)
         for i in np.flatnonzero(live):
-            assert np.asarray(cars.discs[i, :n]) == pytest.approx(ref.discs, abs=1e-4)
+            assert np.asarray(cars.discs[i, :m]) == pytest.approx(ref.discs, abs=1e-4)
         obs = np.array(out.obs)
         boundary = np.asarray(cars.segment) != ref.segment
         obs[boundary, beams + 6] = r.obs[boundary, beams + 6]
         assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
-    assert crashed > 0
+    assert crashed > 0 or wait > 0
 
 
 def test_gates_open_and_close_like_the_numpy_env() -> None:

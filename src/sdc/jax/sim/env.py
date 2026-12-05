@@ -165,8 +165,12 @@ class JaxEnv:
         t = jnp.repeat(c.track[:, None], k, axis=1)
         blocked = sdf_at(self.tracks, t, ahead[..., 0], ahead[..., 1]) < c.discs[..., 2]
         blocked = blocked | (c.discs[..., 2] == 0)
-        xy = jnp.where(blocked[..., None], c.discs[..., :2], ahead)
         v = jnp.where(blocked[..., None], -v, v)
+        hold = blocked
+        if o.wait_distance > 0:  # people don't walk into the car: they wait
+            near = jnp.hypot(ahead[..., 0] - c.x[:, None], ahead[..., 1] - c.y[:, None])
+            hold = hold | (near < c.discs[..., 2] + o.wait_distance)
+        xy = jnp.where(hold[..., None], c.discs[..., :2], ahead)
         return c._replace(discs=jnp.concatenate([xy, c.discs[..., 2:]], axis=-1), disc_v=v)
 
     def relay(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:

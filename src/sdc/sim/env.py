@@ -412,7 +412,8 @@ class BatchedEnv:
         if self.disturbances.active:  # what reaches the wheels; the policy sees what it chose
             self._disturb(controls)
 
-        walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng)
+        here = np.column_stack([self.state.x, self.state.y])
+        walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng, here)
         world = self.world_discs()
         crash = np.zeros(n, dtype=bool)
         drifting = self.car_drift
