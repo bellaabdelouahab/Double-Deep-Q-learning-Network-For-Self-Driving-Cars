@@ -196,3 +196,36 @@ def test_defaults_add_nothing_to_the_run(tmp_path) -> None:
     trainer.run()
     header = (tmp_path / "run" / "train.csv").read_text().splitlines()[0]
     assert header.endswith(",entropy,alpha")
+
+
+def test_evolve_replaces_mastered_scenarios_with_harder_children(tmp_path) -> None:
+    from sdc.sim.scenarios import library
+    from sdc.training import evolve
+
+    library.build(2, 0, tmp_path, ["gravel_hairpin", "spin_on_straight"])
+    tracks = library.load_tracks(tmp_path)
+    n = len(tracks)
+    scenario = np.ones(n, bool)
+    p = np.linspace(0.05, 0.95, n)
+    before = list(tracks)
+    rng = np.random.default_rng(0)
+    replaced = evolve.evolve(tracks, scenario, p, 0.85, 0.5, rng, "g1")
+    assert replaced and all(p[j] > 0.85 for j in replaced)
+    for j in range(n):
+        if j not in replaced:
+            assert tracks[j] is before[j]
+            continue
+        child = tracks[j].scenario
+        assert child is not None and "+g1" in tracks[j].spec.id
+        # harder than some frontier parent: slicker, a patch more, or a faster start
+        (source,) = [t for t in before if t.spec.id == tracks[j].spec.id.split("+")[0]]
+        parent = source.scenario
+        assert parent is not None
+        slicker = len(child.patches) > len(parent.patches) or (
+            bool(parent.patches)
+            and min(g for *_, g in child.patches) < min(g for *_, g in parent.patches)
+        )
+        assert slicker or child.start.speed[1] > parent.start.speed[1]
+        assert tracks[j].sdf is source.sdf  # the same road, not rebuilt
+    with pytest.raises(SettingsError):
+        ExploreSettings(evolve_every=10)  # needs learnability

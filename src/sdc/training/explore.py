@@ -45,6 +45,11 @@ class ExploreSettings(Settings):
     heading_bins: int = 8  # one of them facing backwards
     slip_deg: float = 15.0  # body slip from which a car counts as sliding
     inserts_per_step: int = 32  # new states archived per env step at most
+    # the endless curriculum (training/evolve.py), with learnability: every so many
+    # transitions, mastered scenarios make way for harder children of frontier ones; 0: off
+    evolve_every: int = 0
+    evolve_mastered: float = 0.85  # success above which a scenario counts as mastered
+    evolve_share: float = 0.15  # of the scenarios replaced at most each time
 
     def validate(self) -> None:
         if self.success_laps <= 0 or not 0 < self.success_rate <= 1 or self.floor <= 0:
@@ -55,6 +60,12 @@ class ExploreSettings(Settings):
             raise SettingsError("explore: archive_share must be in [0, 1]")
         if min(self.archive_size, self.s_bins, self.heading_bins, self.inserts_per_step) < 1:
             raise SettingsError("explore: archive sizes and bins must be positive")
+        if self.evolve_every < 0 or not 0 < self.evolve_share <= 1:
+            raise SettingsError("explore: evolve_every >= 0 and 0 < evolve_share <= 1")
+        if self.evolve_every and not self.learnability:
+            raise SettingsError("explore: evolving needs learnability, to know what is mastered")
+        if self.evolve_every and self.archive:
+            raise SettingsError("explore: evolving replaces tracks the archive's states are on")
 
     @property
     def archive(self) -> bool:

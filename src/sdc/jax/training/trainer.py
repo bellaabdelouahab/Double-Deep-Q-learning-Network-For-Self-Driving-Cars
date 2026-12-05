@@ -36,7 +36,7 @@ from sdc.sim.car import Car
 from sdc.sim.env import End
 from sdc.sim.track import Track
 from sdc.sim.track_gen import TrackPool
-from sdc.training import scenarios
+from sdc.training import evolve, scenarios
 from sdc.training.context import Curriculum
 from sdc.training.explore import learnability_weights
 from sdc.training.library import EvalRecorder
@@ -117,6 +117,9 @@ class JaxTrainer:
         self.eval_tracks = TrackPool(s.eval_tracks, seed=s.seed + 10_000, settings=s.tracks).tracks
         weights = None if pool.weights is None else list(pool.weights)
         self.env = env = JaxEnv(self.car, pool.tracks, s.env, jx.cars, weights)
+        self.tracks, self.track_weights = list(pool.tracks), weights
+        self.next_evolve = s.explore.evolve_every
+        self.generations = 0
         # learnability reweighs the scenarios within their share of the pool
         self.pool_weights = np.full(len(pool), 1 / len(pool))
         if pool.weights is not None:
@@ -346,6 +349,10 @@ class JaxTrainer:
                     self.next_reweight += s.explore.reweight_every
             self.transitions += per_call
             self.episodes += int(out[0])
+            if s.explore.evolve_every and self.transitions >= self.next_evolve:
+                self._evolve()
+                while self.next_evolve <= self.transitions:
+                    self.next_evolve += s.explore.evolve_every
             if self.transitions >= self.next_log:
                 ended = max(sums[0], 1)
                 alpha = float(jnp.exp(self.carry["sac"].log_alpha))
@@ -388,6 +395,56 @@ class JaxTrainer:
         p = np.asarray(self.carry["success"])
         w = learnability_weights(self.pool_weights, self.scenario, p, self.settings.explore.floor)
         self.carry = {**self.carry, "logits": jnp.log(jnp.asarray(w, jnp.float32))}
+
+    def _evolve(self) -> None:
+        """Swap mastered scenarios for harder children of frontier ones (training/evolve.py),
+        rebuild the env on the new tracks, and start the cars on them afresh."""
+        s, ex = self.settings, self.settings.explore
+        p = np.asarray(self.carry["success"])
+        rng = np.random.default_rng([s.seed, self.generations])
+        self.generations += 1
+        mastered = float((p[self.scenario] > ex.evolve_mastered).mean())
+        replaced = evolve.evolve(
+            self.tracks, self.scenario, p, ex.evolve_mastered, ex.evolve_share, rng,
+            f"g{self.generations}",
+        )  # fmt: skip
+        self._write(
+            "evolve.csv",
+            {
+                "transitions": self.transitions,
+                "generation": self.generations,
+                "mastered": round(mastered, 4),
+                "replaced": len(replaced),
+                "success": round(float(p[self.scenario].mean()), 4),
+            },
+        )
+        log.info("evolve: %d mastered scenarios replaced (%.0f%% mastered)", len(replaced),
+                 100 * mastered)  # fmt: skip
+        if not replaced:
+            return
+        self.env = env = JaxEnv(self.car, self.tracks, s.env, self.env.n, self.track_weights)
+        self._call = jax.jit(self._iteration, donate_argnums=0)
+        new = np.zeros(len(self.tracks), bool)
+        new[replaced] = True
+        success = jnp.where(jnp.asarray(new), 0.5, self.carry["success"])
+        c = self.carry["cars"]
+        on_new = jnp.asarray(new)[c.track]
+        key = jax.random.fold_in(self.carry["key"], 10_000 + self.generations)
+        k1, k2, k3 = jax.random.split(key, 3)
+        fresh = env._place(c, on_new, k1, self.carry.get("logits"))
+        fresh = fresh._replace(scan=env.lidar(fresh, k2))
+        obs = env.observe(fresh, k3)
+        self.carry = {
+            **self.carry,
+            "cars": fresh._replace(
+                history=jnp.where(
+                    on_new[:, None, None], env.remember(fresh, obs).history, fresh.history
+                )
+            ),
+            "obs": jnp.where(on_new[:, None], obs, self.carry["obs"]),
+            "ret": jnp.where(on_new, 0.0, self.carry["ret"]),
+            "success": success,
+        }
 
     def _explore_row(self) -> dict[str, Any]:
         """Log columns of learnability and the archive: the scenarios' mean success, the
