@@ -166,12 +166,17 @@ class JaxEnv:
         blocked = sdf_at(self.tracks, t, ahead[..., 0], ahead[..., 1]) < c.discs[..., 2]
         blocked = blocked | (c.discs[..., 2] == 0)
         v = jnp.where(blocked[..., None], -v, v)
-        hold = blocked
+        resting = c.disc_pause > 0
+        pause = jnp.maximum(c.disc_pause - self.agent_dt, 0.0)
+        if o.crossing:
+            pause = jnp.where(blocked, o.curb_seconds, pause)
+        hold = blocked | resting
         if o.wait_distance > 0:  # people don't walk into the car: they wait
             near = jnp.hypot(ahead[..., 0] - c.x[:, None], ahead[..., 1] - c.y[:, None])
             hold = hold | (near < c.discs[..., 2] + o.wait_distance)
         xy = jnp.where(hold[..., None], c.discs[..., :2], ahead)
-        return c._replace(discs=jnp.concatenate([xy, c.discs[..., 2:]], axis=-1), disc_v=v)
+        xy = jnp.concatenate([xy, c.discs[..., 2:]], axis=-1)
+        return c._replace(discs=xy, disc_v=v, disc_pause=pause)
 
     def relay(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:
         """New obstacles for the masked cars."""
@@ -179,7 +184,10 @@ class JaxEnv:
             return c
         discs, v = self.lay(c, key)
         m = mask[:, None, None]
-        return c._replace(discs=jnp.where(m, discs, c.discs), disc_v=jnp.where(m, v, c.disc_v))
+        return c._replace(
+            discs=jnp.where(m, discs, c.discs), disc_v=jnp.where(m, v, c.disc_v),
+            disc_pause=jnp.where(mask[:, None], 0.0, c.disc_pause),
+        )  # fmt: skip
 
     def gate_signal(self, c: Cars) -> jax.Array:
         """`gates.signal`: (cars, 3) the next gate ahead's distance, open, time to change."""
@@ -362,6 +370,7 @@ class JaxEnv:
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
             history=jnp.zeros_like(c.history), discs=c.discs, disc_v=c.disc_v,
+            disc_pause=c.disc_pause,
             gate_phase=c.gate_phase,
             # a key of its own, so the draws above stay what they were without disturbances
             **dict(
@@ -384,6 +393,7 @@ class JaxEnv:
             scan=jnp.zeros((n, beams)), controls=jnp.zeros((n, 3)),
             history=jnp.zeros((n, self.settings.memory * self.settings.memory_every, FELT)),
             discs=jnp.zeros((n, self.k_obs, 3)), disc_v=jnp.zeros((n, self.k_obs, 2)),
+            disc_pause=jnp.zeros((n, self.k_obs)),
             gate_phase=jnp.zeros((n, self.tracks.gate_s.shape[1])),
             **dict(zip(DISTURBANCE, self._undisturbed(), strict=True)),
         )  # fmt: skip

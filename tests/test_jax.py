@@ -55,6 +55,9 @@ def as_cars(ref: BatchedEnv) -> Cars:
         disc_v=jnp.asarray(
             np.broadcast_to(ref.disc_velocity, (ref.n, *ref.disc_velocity.shape)), jnp.float32
         ),
+        disc_pause=jnp.asarray(
+            np.broadcast_to(ref.disc_pause, (ref.n, *ref.disc_pause.shape)), jnp.float32
+        ),
         # the NumPy env's gates run on its clock, the JAX env's on each car's own
         gate_phase=jnp.asarray(
             np.mod(ref.gate_phase + (ref.agent_steps - ref.steps[:, None]) / ref.gates.period, 1.0),
@@ -522,10 +525,11 @@ def test_memory_is_past_observations() -> None:
     assert now[:, b + 14 : b + 20] == pytest.approx(seen[-5][:, b : b + 6])  # 4 steps ago
 
 
-@pytest.mark.parametrize("n,wait", [(8, 0.0), (1, 0.8)])
-def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float) -> None:
+@pytest.mark.parametrize("n,wait,curb", [(8, 0.0, 0.0), (1, 0.8, 0.0), (8, 0.0, 1.5)])
+def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, curb: float) -> None:
     """With `wait_distance` people wait for the car; the NumPy env's for any of its cars, the
-    JAX env's for their own, so that is checked with one car."""
+    JAX env's for their own, so that is checked with one car. With `curb_seconds` they rest
+    on the kerb between crossings."""
     from sdc.jax.sim.env import FAR
     from sdc.sim.obstacles import ObstacleSettings
 
@@ -540,6 +544,7 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float) ->
             every_seconds=1000.0,
             clear=1.0,
             wait_distance=wait,
+            curb_seconds=curb,
         ),
     )
     track = TrackPool(2, seed=3).tracks[1]
@@ -555,9 +560,11 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float) ->
         pad = env.k_obs - len(ref.discs)
         discs = np.r_[ref.discs, np.tile([FAR, FAR, 0.0], (pad, 1))]
         v = np.r_[ref.disc_velocity, np.zeros((pad, 2))]
+        rest = np.r_[ref.disc_pause, np.zeros(pad)]
         return c._replace(
             discs=jnp.asarray(np.broadcast_to(discs, (n, *discs.shape)), jnp.float32),
             disc_v=jnp.asarray(np.broadcast_to(v, (n, *v.shape)), jnp.float32),
+            disc_pause=jnp.asarray(np.broadcast_to(rest, (n, *rest.shape)), jnp.float32),
         )
 
     rng = np.random.default_rng(0)

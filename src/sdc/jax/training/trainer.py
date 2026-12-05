@@ -63,7 +63,7 @@ class Replay:
 
 # `Cars` fields newer than some checkpoints, oldest first: a checkpoint missing k fields
 # lacks the last k
-NEWER_CARS = ("history", "discs", "disc_v", "gate_phase")
+NEWER_CARS = ("history", "discs", "disc_v", "disc_pause", "gate_phase")
 
 
 def widened(saved: list[np.ndarray], like: Any) -> list[np.ndarray]:

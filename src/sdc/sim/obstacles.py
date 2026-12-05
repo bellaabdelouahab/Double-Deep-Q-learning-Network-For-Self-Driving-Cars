@@ -31,14 +31,17 @@ class ObstacleSettings(Settings):
     # a walker whose next step comes this close (m) to a car's centre waits instead, as people
     # don't walk into a car; 0: they walk on regardless, so a stopped car still gets hit
     wait_distance: float = 0.0
+    # a crossing walker who reaches the far side stays on the kerb this long before crossing
+    # back, so the road is clear between crossings; 0: they pace back and forth non-stop
+    curb_seconds: float = 0.0
 
     def validate(self) -> None:
         if self.per_10m < 0 or self.every_seconds <= 0 or self.clear < 0:
             raise SettingsError("obstacles: per_10m and clear >= 0, every_seconds > 0")
         if not 0 < self.radius[0] <= self.radius[1]:
             raise SettingsError("obstacles radius must be 0 < low <= high")
-        if self.wait_distance < 0:
-            raise SettingsError("obstacles: wait_distance can't be negative")
+        if self.wait_distance < 0 or self.curb_seconds < 0:
+            raise SettingsError("obstacles: wait_distance and curb_seconds can't be negative")
         if not 0 <= self.speed[0] <= self.speed[1] or self.turn_seconds <= 0:
             raise SettingsError("obstacles: speed 0 <= low <= high, turn_seconds > 0")
 
@@ -97,10 +100,12 @@ def walk(
     dt: float,
     rng: np.random.Generator,
     cars: Array | None = None,
+    pause: Array | None = None,
 ) -> None:
     """Move the discs one step in place; one that would touch a wall turns back instead, one
     that would come within `wait_distance` of a car (`cars` (n, 2) x, y) waits, and now and
-    then one picks a new heading, back the way it came as often as not."""
+    then one picks a new heading, back the way it came as often as not. `pause` (k,) is the
+    seconds each crossing walker still stays on the kerb; updated in place."""
     if len(discs) == 0 or s.speed[1] == 0:
         return
     if not s.crossing:
@@ -109,9 +114,15 @@ def walk(
     ahead = discs[:, :2] + velocity * dt
     blocked = track.distance(ahead) < discs[:, 2]
     velocity[blocked] *= -1
+    resting = np.zeros(len(discs), bool)
+    if pause is not None and len(pause):
+        resting = pause > 0
+        pause[:] = np.maximum(pause - dt, 0.0)
+        if s.crossing:
+            pause[blocked] = s.curb_seconds
     waiting = np.zeros(len(discs), bool)
     if s.wait_distance > 0 and cars is not None and len(cars):
         near = np.hypot(ahead[:, None, 0] - cars[None, :, 0], ahead[:, None, 1] - cars[None, :, 1])
         waiting = near.min(axis=1) < discs[:, 2] + s.wait_distance
-    move = ~blocked & ~waiting
+    move = ~blocked & ~waiting & ~resting
     discs[move, :2] = ahead[move]

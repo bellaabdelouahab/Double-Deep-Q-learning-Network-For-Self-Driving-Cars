@@ -46,6 +46,7 @@ class Cars(NamedTuple):
     history: jax.Array  # (cars, memory * memory_every, FELT) past felt readings, newest first
     discs: jax.Array  # (cars, K, 3) each car's obstacles: x, y, radius; unused: radius 0, far
     disc_v: jax.Array  # (cars, K, 2) their velocities
+    disc_pause: jax.Array  # (cars, K) seconds each crossing walker still stays on the kerb
     gate_phase: jax.Array  # (cars, G) where in its cycle each gate of the car's track started
 
 

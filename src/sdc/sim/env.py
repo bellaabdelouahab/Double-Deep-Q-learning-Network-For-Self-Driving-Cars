@@ -269,6 +269,7 @@ class Step:
 class BatchedEnv:
     discs: Array = np.zeros((0, 3))  # obstacles: x, y, radius (sim/obstacles.py)
     disc_velocity: Array = np.zeros((0, 2))
+    disc_pause: Array = np.zeros(0)
     last_controls: Array  # (cars, 3) the actions applied last step
 
     def __init__(
@@ -364,6 +365,7 @@ class BatchedEnv:
         self.gate_phase = self.rng.uniform(0, 1, len(self.gates))
         self.agent_steps = 0
         self.discs, self.disc_velocity = np.zeros((0, 3)), np.zeros((0, 2))
+        self.disc_pause = np.zeros(0)
         self._allocate()
         self._reset_cars(np.ones(self.n, dtype=bool))
         if len(self.gates):  # a gate where a car starts is just opening
@@ -399,6 +401,7 @@ class BatchedEnv:
             if o.crossing
             else headings(o.speed, self.rng, len(self.discs))
         )
+        self.disc_pause = np.zeros(len(self.discs))
 
     def step(self, actions: Array) -> Step:
         """Apply (cars, 3) actions: steer -1..1, throttle -1..1, handbrake 0..1."""
@@ -413,7 +416,10 @@ class BatchedEnv:
             self._disturb(controls)
 
         here = np.column_stack([self.state.x, self.state.y])
-        walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng, here)
+        walk(
+            self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng, here,
+            self.disc_pause,
+        )  # fmt: skip
         world = self.world_discs()
         crash = np.zeros(n, dtype=bool)
         drifting = self.car_drift
