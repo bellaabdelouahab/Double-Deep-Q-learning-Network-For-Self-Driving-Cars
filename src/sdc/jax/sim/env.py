@@ -19,6 +19,7 @@ from sdc.sim.car import Car
 from sdc.sim.collision import outline_samples
 from sdc.sim.env import (
     BRAKE_FAILURE,
+    FELT,
     HIDDEN,
     NEVER,
     OBS_LIMIT,
@@ -26,17 +27,17 @@ from sdc.sim.env import (
     SENSITIVITY,
     BatchedEnv,
     End,
-    FELT,
     EnvSettings,
     motion_inputs,
 )
+from sdc.sim.gates import FAR, SIGNAL_RANGE, START_CLEAR
 from sdc.sim.lidar import beam_angles
 from sdc.sim.physics import GRAVITY, STOP_SPEED, drift_params, grip_params
 from sdc.sim.track import Track
 
 from . import collision, lidar
 from .physics import Cars, step_drift, step_grip
-from .track import DISTURB, disturbances, pose_at, project, stack_tracks, wrap
+from .track import DISTURB, disturbances, pose_at, project, sdf_at, stack_tracks, wrap
 
 DISTURBANCE = ("disturb_at", "pull", "brake_kept", "gain", "hidden")  # `Cars` fields
 
@@ -68,8 +69,8 @@ class JaxEnv:
         s = self.settings = settings
         if s.observation != "sim" or s.action_delay or s.observation_delay:
             raise SettingsError("the JAX env has the 'sim' observation and no delays")
-        if s.randomise.active or s.obstacles.per_10m > 0 or s.lidar.sweep:
-            raise SettingsError("the JAX env has no randomisation, obstacles or LiDAR sweep")
+        if s.randomise.active or s.lidar.sweep:
+            raise SettingsError("the JAX env has no randomisation or LiDAR sweep")
         self.n = cars
         self.tracks = stack_tracks(tracks, s)
         self.disturbed = any(disturbances(t, s).active for t in tracks)
@@ -96,6 +97,13 @@ class JaxEnv:
         self.angles = jnp.asarray(beam_angles(s.lidar.beams, s.lidar.fov_deg))
         self.scan_every = ref.scan_every
         self.dt, self.agent_dt = ref.dt, ref.agent_dt
+        # obstacles: each car has its own (it may be on its own track), K slots, as many in
+        # use as its track's length asks for
+        o = s.obstacles
+        longest = max(t.length for t in tracks)
+        self.k_obs = max(1, math.ceil(o.per_10m * longest / 10)) if o.per_10m > 0 else 0
+        self.obs_count = jnp.round(o.per_10m * self.tracks.length / 10).astype(jnp.int32)
+        self.relay_every = max(1, round(o.every_seconds / self.agent_dt))
 
     # --- the simulator pieces, on this env's tracks and car ---
 
@@ -111,6 +119,97 @@ class JaxEnv:
         dist = jnp.hypot(x[:, None] - found[..., 0], y[:, None] - found[..., 1])
         inside = jnp.clip(1 - dist / found[..., 2], 0.0, 1.0)
         return jnp.min(1 - inside * (1 - found[..., 3]), axis=1)
+
+    def lay(self, c: Cars, key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """`obstacles.lay_obstacles` per car on its own track, clear of where it is now:
+        discs (cars, K, 3) and their velocities (cars, K, 2)."""
+        o, tr, n, k = self.settings.obstacles, self.tracks, self.n, self.k_obs
+        k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+        t = jnp.repeat(c.track[:, None], k, axis=1).reshape(-1)
+        s = jax.random.uniform(k1, (n * k,)) * tr.length[t]
+        x, y, yaw, i = pose_at(tr, t, s, jnp.ones(n * k))
+        side = jnp.where(jax.random.bernoulli(k2, 0.5, (n * k,)), 1.0, -1.0)
+        side = side * tr.width[t, i] / 2 * 0.4  # the gap is on the other side
+        x, y = (x - jnp.sin(yaw) * side).reshape(n, k), (y + jnp.cos(yaw) * side).reshape(n, k)
+        yaw = yaw.reshape(n, k)
+        r = jax.random.uniform(k3, (n, k), minval=o.radius[0], maxval=o.radius[1])
+        used = jnp.arange(k)[None] < self.obs_count[c.track][:, None]
+        used = used & (jnp.hypot(x - c.x[:, None], y - c.y[:, None]) >= o.clear)
+        discs = jnp.stack(
+            [jnp.where(used, x, FAR), jnp.where(used, y, FAR), jnp.where(used, r, 0.0)], axis=-1
+        )
+        speed = jax.random.uniform(k4, (n, k), minval=o.speed[0], maxval=o.speed[1])
+        if o.crossing:  # straight across the road, either way
+            speed = speed * jnp.where(jax.random.bernoulli(k5, 0.5, (n, k)), 1.0, -1.0)
+            heading = yaw + math.pi / 2
+        else:
+            heading = jax.random.uniform(k5, (n, k), minval=-math.pi, maxval=math.pi)
+        v = jnp.stack([speed * jnp.cos(heading), speed * jnp.sin(heading)], axis=-1)
+        return discs, v
+
+    def walk(self, c: Cars, key: jax.Array) -> Cars:
+        """`obstacles.walk`: the discs move one agent step; one about to touch a wall turns
+        back, and (unless crossing) now and then one picks a new heading."""
+        o, n, k = self.settings.obstacles, self.n, self.k_obs
+        if not k or o.speed[1] == 0:
+            return c
+        v = c.disc_v
+        if not o.crossing:
+            k1, k2, k3 = jax.random.split(key, 3)
+            turning = jax.random.uniform(k1, (n, k)) < self.agent_dt / o.turn_seconds
+            angle = jax.random.uniform(k2, (n, k), minval=-math.pi, maxval=math.pi)
+            speed = jax.random.uniform(k3, (n, k), minval=o.speed[0], maxval=o.speed[1])
+            new = jnp.stack([speed * jnp.cos(angle), speed * jnp.sin(angle)], axis=-1)
+            v = jnp.where(turning[..., None], new, v)
+        ahead = c.discs[..., :2] + v * self.agent_dt
+        t = jnp.repeat(c.track[:, None], k, axis=1)
+        blocked = sdf_at(self.tracks, t, ahead[..., 0], ahead[..., 1]) < c.discs[..., 2]
+        blocked = blocked | (c.discs[..., 2] == 0)
+        xy = jnp.where(blocked[..., None], c.discs[..., :2], ahead)
+        v = jnp.where(blocked[..., None], -v, v)
+        return c._replace(discs=jnp.concatenate([xy, c.discs[..., 2:]], axis=-1), disc_v=v)
+
+    def relay(self, c: Cars, mask: jax.Array, key: jax.Array) -> Cars:
+        """New obstacles for the masked cars."""
+        if not self.k_obs:
+            return c
+        discs, v = self.lay(c, key)
+        m = mask[:, None, None]
+        return c._replace(discs=jnp.where(m, discs, c.discs), disc_v=jnp.where(m, v, c.disc_v))
+
+    def gate_signal(self, c: Cars) -> jax.Array:
+        """`gates.signal`: (cars, 3) the next gate ahead's distance, open, time to change."""
+        tr, n = self.tracks, self.n
+        t = c.track
+        if not tr.gate_s.shape[1]:
+            return jnp.tile(jnp.asarray([1.0, 1.0, 0.0]), (n, 1))
+        length = tr.length[t][:, None]
+        ahead = jnp.mod((tr.gate_s[t] - c.s[:, None]) * c.direction[:, None], length)
+        ahead = jnp.where(jnp.isfinite(tr.gate_s[t]), ahead, jnp.inf)
+        g = jnp.argmin(ahead, axis=1)
+        dist = jnp.take_along_axis(ahead, g[:, None], axis=1)[:, 0]
+        cycle = jnp.mod(c.steps[:, None] / tr.gate_period[t] + c.gate_phase, 1.0)
+        share = tr.gate_open[t]
+        open_ = cycle < share
+        left = jnp.where(open_, share - cycle, 1 - cycle)
+        pick = lambda a: jnp.take_along_axis(a, g[:, None], axis=1)[:, 0]  # noqa: E731
+        near = dist < SIGNAL_RANGE
+        return jnp.stack(
+            [
+                jnp.minimum(dist / SIGNAL_RANGE, 1.0),
+                jnp.where(near, pick(open_), 1.0),
+                jnp.where(near, pick(left), 0.0),
+            ],
+            axis=1,
+        )
+
+    def gate_phases(self, c: Cars, key: jax.Array) -> jax.Array:
+        """Random starting points of the gates' cycles; a gate where a car starts is just
+        opening."""
+        posts = self.tracks.gate_posts[c.track]  # (cars, G, P, 3)
+        phase = jax.random.uniform(key, posts.shape[:2])
+        d = jnp.hypot(posts[..., 0] - c.x[:, None, None], posts[..., 1] - c.y[:, None, None])
+        return jnp.where(d.min(axis=2) < START_CLEAR, 0.0, phase)
 
     def remember(self, c: Cars, obs: jax.Array) -> Cars:
         """`obs` becomes the newest memory (`EnvSettings.memory`)."""
@@ -142,6 +241,8 @@ class JaxEnv:
         for d in s.surface_ahead:  # how much grip is missing there: 0 normal road
             x, y = c.x + jnp.cos(c.yaw) * d, c.y + jnp.sin(c.yaw) * d
             parts.append((1 - self.grip_at(c, x, y))[:, None])
+        if s.gates.per_10m > 0 and s.gates.signal:
+            parts.append(self.gate_signal(c))
         if s.memory:
             parts.append(c.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = jnp.concatenate(parts, axis=1)
@@ -256,12 +357,15 @@ class JaxEnv:
             track=track, segment=seg, s=arc, lateral=lat, direction=direction,
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
-            history=jnp.zeros_like(c.history),
+            history=jnp.zeros_like(c.history), discs=c.discs, disc_v=c.disc_v,
+            gate_phase=c.gate_phase,
             # a key of its own, so the draws above stay what they were without disturbances
             **dict(
                 zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1), track), strict=True)
             ),
         )  # fmt: skip
+        fresh = self.relay(fresh, jnp.ones(n, bool), jax.random.fold_in(key, 3))
+        fresh = fresh._replace(gate_phase=self.gate_phases(fresh, jax.random.fold_in(key, 4)))
         return blend(mask, fresh, c)
 
     # --- public ---
@@ -275,6 +379,8 @@ class JaxEnv:
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros((n, beams)), controls=jnp.zeros((n, 3)),
             history=jnp.zeros((n, self.settings.memory * self.settings.memory_every, FELT)),
+            discs=jnp.zeros((n, self.k_obs, 3)), disc_v=jnp.zeros((n, self.k_obs, 2)),
+            gate_phase=jnp.zeros((n, self.tracks.gate_s.shape[1])),
             **dict(zip(DISTURBANCE, self._undisturbed(), strict=True)),
         )  # fmt: skip
         k1, k2, k3 = jax.random.split(key, 3)
@@ -301,6 +407,8 @@ class JaxEnv:
             mu = self.drift[5] * self.grip_at(c, c.x, c.y)
         # what reaches the wheels; the policy (and the jerk term) see what it chose
         w = self._disturb(c, u) if self.disturbed else u
+        key, kw = jax.random.split(key)
+        c = self.walk(c, kw)
 
         def substep(_: int, carry: tuple[Cars, jax.Array]) -> tuple[Cars, jax.Array]:
             c, crash = carry
@@ -337,6 +445,8 @@ class JaxEnv:
             stall_time=jnp.where(gained, 0.0, c.stall_time + self.agent_dt),
             steps=c.steps + 1,
         )  # fmt: skip
+        if self.k_obs:  # a new layout now and then, so none is learnt by heart
+            c = self.relay(c, c.steps % self.relay_every == 0, jax.random.fold_in(key, 7))
 
         body_slip = jnp.abs(jnp.arctan2(c.vy, jnp.abs(c.vx) + 1e-9))
         spin = (body_slip > math.radians(s.drift_reward.spin_deg)) & (c.vx > s.blend_speed)

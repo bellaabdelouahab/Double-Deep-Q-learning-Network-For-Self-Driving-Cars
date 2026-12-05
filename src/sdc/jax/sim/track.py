@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from sdc.settings import SettingsError
+from sdc.sim import gates
 from sdc.sim.env import DisturbanceSettings, EnvSettings, onset_steps
 from sdc.sim.surface import patches
 from sdc.sim.track import Track
@@ -39,6 +40,11 @@ class Tracks(NamedTuple):
     stall: jax.Array  # (T,) stall_seconds
     disturb: jax.Array  # (T, 15) `DISTURB` columns
     onset: jax.Array  # (T, 2) int, first and last step a disturbance can set in at
+    # gates (`sim/gates.py`), padded to the most any track has; padding is never ahead
+    gate_s: jax.Array  # (T, G) arc length; padding inf
+    gate_posts: jax.Array  # (T, G, posts, 3)
+    gate_period: jax.Array  # (T, G) agent steps
+    gate_open: jax.Array  # (T, G) share of the period open; padding 1 (never shut)
 
 
 # Tracks.start: ranges as (low, high) pairs, direction +1/-1 or 0 for either
@@ -92,6 +98,9 @@ def stack_tracks(tracks: list[Track], env: EnvSettings) -> Tracks:
     if cells[-1] >= 2**31:
         raise SettingsError("the tracks' maps are too big to stack: use a coarser resolution")
     faults = [disturbances(t, env) for t in tracks]
+    laid = [gates.layout(t, env.gates, env.agent_hz) for t in tracks]
+    g = max(len(x) for x in laid)
+    posts = env.gates.posts
     return Tracks(
         sdf=jnp.asarray(np.concatenate([t.sdf.ravel().astype(np.float32) for t in tracks])),
         offset=jnp.asarray(cells[:-1], jnp.int32),
@@ -118,6 +127,10 @@ def stack_tracks(tracks: list[Track], env: EnvSettings) -> Tracks:
         ),
         disturb=jnp.asarray([disturb_row(d) for d in faults]),
         onset=jnp.asarray([onset_steps(env, d) for d in faults], jnp.int32),
+        gate_s=jnp.asarray(np.stack([pad(x.s, (g,), np.inf) for x in laid])),
+        gate_posts=jnp.asarray(np.stack([pad(x.posts, (g, posts, 3)) for x in laid])),
+        gate_period=jnp.asarray(np.stack([pad(x.period, (g,), 1.0) for x in laid])),
+        gate_open=jnp.asarray(np.stack([pad(x.open_share, (g,), 1.0) for x in laid])),
     )
 
 

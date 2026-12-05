@@ -44,6 +44,9 @@ class Cars(NamedTuple):
     gain: jax.Array  # (cars, 2) steering, throttle
     hidden: jax.Array  # (cars, obs_size) bool
     history: jax.Array  # (cars, memory * memory_every, FELT) past felt readings, newest first
+    discs: jax.Array  # (cars, K, 3) each car's obstacles: x, y, radius; unused: radius 0, far
+    disc_v: jax.Array  # (cars, K, 2) their velocities
+    gate_phase: jax.Array  # (cars, G) where in its cycle each gate of the car's track started
 
 
 def _free_speed(top: jax.Array, max_accel: jax.Array, drag: jax.Array) -> jax.Array:

@@ -17,11 +17,12 @@ import numpy as np
 
 from sdc.geometry import Array
 from sdc.settings import Settings, SettingsError
-from sdc.sim import rewards
+from sdc.sim import gates, rewards
 from sdc.sim.car import Car
 from sdc.sim.collision import clearance, outline_samples
+from sdc.sim.gates import GateSettings
 from sdc.sim.lidar import Lidar, LidarSettings
-from sdc.sim.obstacles import ObstacleSettings, headings, lay_obstacles, walk
+from sdc.sim.obstacles import ObstacleSettings, across, headings, lay_obstacles, walk
 from sdc.sim.physics import (
     STOP_SPEED,
     CarState,
@@ -63,8 +64,10 @@ FELT = 6  # the readings memory keeps: speed, sideways speed, yaw rate, steer, t
 
 
 def extra_inputs(s: EnvSettings) -> int:
-    """How many inputs follow the 'sim' observation's own: grip ahead, then memory."""
-    return len(s.surface_ahead) + FELT * s.memory
+    """How many inputs follow the 'sim' observation's own: grip ahead, the next gate, then
+    memory."""
+    gate = gates.SIGNAL if s.gates.per_10m > 0 and s.gates.signal else 0
+    return len(s.surface_ahead) + gate + FELT * s.memory
 
 
 def motion_inputs(s: EnvSettings) -> int:
@@ -224,6 +227,7 @@ class EnvSettings(Settings):
     randomise: RandomiseSettings = field(default_factory=RandomiseSettings)
     surface: SurfaceSettings = field(default_factory=SurfaceSettings)
     obstacles: ObstacleSettings = field(default_factory=ObstacleSettings)
+    gates: GateSettings = field(default_factory=GateSettings)
     disturbances: DisturbanceSettings = field(default_factory=DisturbanceSettings)
 
     def validate(self) -> None:
@@ -237,8 +241,8 @@ class EnvSettings(Settings):
             raise SettingsError("delays and motion_noise can't be negative")
         if self.memory < 0 or self.memory_every < 1:
             raise SettingsError("memory can't be negative and memory_every must be at least 1")
-        if (self.memory or self.surface_ahead) and self.observation != "sim":
-            raise SettingsError("surface_ahead and memory are for the 'sim' observation")
+        if (self.memory or self.surface_ahead or self.gates.per_10m) and self.observation != "sim":
+            raise SettingsError("surface_ahead, gates and memory are for the 'sim' observation")
 
     @property
     def substeps(self) -> int:
@@ -298,6 +302,8 @@ class BatchedEnv:
         self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 7) + extra_inputs(s)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
         self.patches = patches(self.track, s.surface)
+        self.gates = gates.layout(self.track, s.gates, s.agent_hz)
+        self.gate_phase = np.zeros(len(self.gates))
         self._overridden: tuple[object, object, DisturbanceSettings] | None = None
         self._allocate()
 
@@ -354,14 +360,33 @@ class BatchedEnv:
         elif isinstance(self.tracks, TrackPool):
             self.track = self.tracks.sample(self.rng)
         self.patches = patches(self.track, self.settings.surface)
+        self.gates = gates.layout(self.track, self.settings.gates, self.settings.agent_hz)
+        self.gate_phase = self.rng.uniform(0, 1, len(self.gates))
         self.agent_steps = 0
         self.discs, self.disc_velocity = np.zeros((0, 3)), np.zeros((0, 2))
         self._allocate()
         self._reset_cars(np.ones(self.n, dtype=bool))
+        if len(self.gates):  # a gate where a car starts is just opening
+            near = (
+                np.hypot(
+                    self.gates.posts[:, None, :, 0] - self.state.x[None, :, None],
+                    self.gates.posts[:, None, :, 1] - self.state.y[None, :, None],
+                ).min(axis=(1, 2))
+                < gates.START_CLEAR
+            )
+            self.gate_phase[near] = 0.0
         if self.settings.obstacles.per_10m > 0:
             self._lay_obstacles()
+        if self.settings.obstacles.per_10m > 0 or len(self.gates):
             self._observe(np.ones(self.n, dtype=bool))  # see them from the start
         return self._delayed_obs()
+
+    def world_discs(self) -> Array:
+        """The obstacles and the posts of the gates closed now: everything but the walls."""
+        if not len(self.gates):
+            return self.discs
+        shut = ~gates.is_open(self.gates, self.gate_phase, np.float64(self.agent_steps))
+        return np.vstack([self.discs, gates.closed_posts(self.gates, ~shut)])
 
     def _lay_obstacles(self) -> None:
         """A new obstacle layout, clear of where the cars are now."""
@@ -369,7 +394,11 @@ class BatchedEnv:
         count = round(o.per_10m * self.track.length / 10)
         here = np.column_stack([st.x, st.y])
         self.discs = lay_obstacles(self.track, count, o.radius, self.rng, here, o.clear)
-        self.disc_velocity = headings(o.speed, self.rng, len(self.discs))
+        self.disc_velocity = (
+            across(self.track, self.discs, o.speed, self.rng)
+            if o.crossing
+            else headings(o.speed, self.rng, len(self.discs))
+        )
 
     def step(self, actions: Array) -> Step:
         """Apply (cars, 3) actions: steer -1..1, throttle -1..1, handbrake 0..1."""
@@ -384,6 +413,7 @@ class BatchedEnv:
             self._disturb(controls)
 
         walk(self.track, self.discs, self.disc_velocity, s.obstacles, self.agent_dt, self.rng)
+        world = self.world_discs()
         crash = np.zeros(n, dtype=bool)
         drifting = self.car_drift
         mixed = drifting.any() and not drifting.all()
@@ -406,7 +436,7 @@ class BatchedEnv:
                 step_drift(self.state, controls, drift_p, self.dt)
             else:
                 step_grip(self.state, controls, self.car_grip_p, self.dt)
-            hit = clearance(self.track, self.samples, self.state, self.discs) <= 0
+            hit = clearance(self.track, self.samples, self.state, world) <= 0
             if hit.any():
                 # stop the crashed cars where they hit instead of letting them drive on
                 st = self.state
@@ -623,7 +653,11 @@ class BatchedEnv:
         s, p, st = self.settings, self.params, self.state
         if scan_mask.any():
             self.scan[scan_mask] = self.lidar.scan(
-                self.track, st.subset(scan_mask), self.rng, self.car_noise[scan_mask], self.discs
+                self.track,
+                st.subset(scan_mask),
+                self.rng,
+                self.car_noise[scan_mask],
+                self.world_discs(),
             )
 
         motion = np.column_stack(
@@ -659,6 +693,17 @@ class BatchedEnv:
         for d in s.surface_ahead:  # how much grip is missing there: 0 normal road
             x, y = st.x + np.cos(st.yaw) * d, st.y + np.sin(st.yaw) * d
             parts.append((1 - grip_at(self.patches, x, y))[:, None])
+        if s.gates.per_10m > 0 and s.gates.signal:
+            parts.append(
+                gates.signal(
+                    self.gates,
+                    self.gate_phase,
+                    float(self.agent_steps),
+                    self.s,
+                    self.direction,
+                    self.track.length,
+                )
+            )
         if s.memory:
             parts.append(self.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
@@ -668,9 +713,7 @@ class BatchedEnv:
         if s.memory:  # this observation becomes the newest memory (of the restarted cars only)
             keep = np.ones(self.n, bool) if rows is None else rows
             felt = obs[:, s.lidar.beams : s.lidar.beams + FELT]
-            self.history[keep] = np.concatenate(
-                [felt[keep, None], self.history[keep, :-1]], axis=1
-            )
+            self.history[keep] = np.concatenate([felt[keep, None], self.history[keep, :-1]], axis=1)
         if rows is None:
             self._obs.append(obs)
         return obs

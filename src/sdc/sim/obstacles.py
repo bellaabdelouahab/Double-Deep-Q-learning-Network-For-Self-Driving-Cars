@@ -26,6 +26,8 @@ class ObstacleSettings(Settings):
     clear: float = 4.0  # metres kept free around every car when a layout is drawn
     speed: tuple[float, float] = (0.0, 0.0)  # m/s each obstacle walks at; 0 = standing
     turn_seconds: float = 2.0  # on average, how long one walks before picking a new heading
+    # pedestrians: each walks straight across the road and back, never turning at random
+    crossing: bool = False
 
     def validate(self) -> None:
         if self.per_10m < 0 or self.every_seconds <= 0 or self.clear < 0:
@@ -70,6 +72,18 @@ def headings(speed: tuple[float, float], rng: np.random.Generator, k: int) -> Ar
     return np.column_stack([v * np.cos(angle), v * np.sin(angle)])
 
 
+def across(
+    track: Track, discs: Array, speed: tuple[float, float], rng: np.random.Generator
+) -> Array:
+    """(k, 2) velocities straight across the road where each disc stands, either way."""
+    k = len(discs)
+    if k == 0:
+        return np.zeros((0, 2))
+    yaw = np.array([track.pose_at(track.project(d[:2]).s).yaw for d in discs])
+    v = rng.uniform(*speed, k) * rng.choice([-1.0, 1.0], k)
+    return np.column_stack([-np.sin(yaw) * v, np.cos(yaw) * v])
+
+
 def walk(
     track: Track,
     discs: Array,
@@ -82,8 +96,9 @@ def walk(
     now and then one picks a new heading, back the way it came as often as not."""
     if len(discs) == 0 or s.speed[1] == 0:
         return
-    turning = rng.random(len(discs)) < dt / s.turn_seconds
-    velocity[turning] = headings(s.speed, rng, int(turning.sum()))
+    if not s.crossing:
+        turning = rng.random(len(discs)) < dt / s.turn_seconds
+        velocity[turning] = headings(s.speed, rng, int(turning.sum()))
     ahead = discs[:, :2] + velocity * dt
     blocked = track.distance(ahead) < discs[:, 2]
     velocity[blocked] *= -1

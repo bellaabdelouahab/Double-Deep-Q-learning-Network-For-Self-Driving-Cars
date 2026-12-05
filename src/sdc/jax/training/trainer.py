@@ -61,13 +61,29 @@ class Replay:
         }
 
 
+# `Cars` fields newer than some checkpoints, oldest first: a checkpoint missing k fields
+# lacks the last k
+NEWER_CARS = ("history", "discs", "disc_v", "gate_phase")
+
+
 def widened(saved: list[np.ndarray], like: Any) -> list[np.ndarray]:
     """Checkpoint leaves for the tree `like`. The agent's first-layer kernels, and their Adam
     moments, from before reward terms were added get zero rows for the new context columns:
     at the end of the actor's inputs, before the action in the critics'."""
     paths = jax.tree_util.tree_flatten_with_path(like)[0]
-    if len(paths) != len(saved):
+    missing = len(paths) - len(saved)
+    if not 0 <= missing <= len(NEWER_CARS):
         raise SettingsError(f"a checkpoint of {len(saved)} arrays doesn't fit {len(paths)}")
+    # cars' fields added since the checkpoint was saved start empty
+    absent = NEWER_CARS[len(NEWER_CARS) - missing :]
+    saved = list(saved)
+    for i, (path, leaf) in enumerate(paths):
+        if any(jax.tree_util.keystr(path).endswith("." + f) for f in absent):
+            saved.insert(i, np.zeros(leaf.shape, leaf.dtype))
+    if len(saved) != len(paths):
+        raise SettingsError(
+            f"a checkpoint of {len(saved) - missing} arrays doesn't fit {len(paths)}"
+        )
     out = []
     for (path, leaf), array in zip(paths, saved, strict=True):
         key = jax.tree_util.keystr(path)

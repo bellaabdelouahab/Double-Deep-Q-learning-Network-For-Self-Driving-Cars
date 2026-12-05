@@ -51,6 +51,15 @@ def as_cars(ref: BatchedEnv) -> Cars:
         gain=jnp.asarray(ref.gain, jnp.float32),
         hidden=jnp.asarray(ref.hidden),
         history=jnp.asarray(ref.history),
+        discs=jnp.asarray(np.broadcast_to(ref.discs, (ref.n, *ref.discs.shape)), jnp.float32),
+        disc_v=jnp.asarray(
+            np.broadcast_to(ref.disc_velocity, (ref.n, *ref.disc_velocity.shape)), jnp.float32
+        ),
+        # the NumPy env's gates run on its clock, the JAX env's on each car's own
+        gate_phase=jnp.asarray(
+            np.mod(ref.gate_phase + (ref.agent_steps - ref.steps[:, None]) / ref.gates.period, 1.0),
+            jnp.float32,
+        ),
     )
 
 
@@ -511,3 +520,93 @@ def test_memory_is_past_observations() -> None:
     now = seen[-1]
     assert now[:, b + 8 : b + 14] == pytest.approx(seen[-3][:, b : b + 6])  # 2 steps ago
     assert now[:, b + 14 : b + 20] == pytest.approx(seen[-5][:, b : b + 6])  # 4 steps ago
+
+
+def test_sees_and_hits_walking_people_like_the_numpy_env() -> None:
+    from sdc.jax.sim.env import FAR
+    from sdc.sim.obstacles import ObstacleSettings
+
+    s = EnvSettings(
+        cars=8,
+        drift=True,
+        lidar=LidarSettings(noise=0.0),
+        obstacles=ObstacleSettings(
+            per_10m=3.0, speed=(0.5, 1.0), crossing=True, every_seconds=1000.0, clear=1.0
+        ),
+    )
+    track = TrackPool(2, seed=3).tracks[1]
+    car = Car.builtin("drifter")
+    ref = BatchedEnv(car, track, s, seed=1)
+    ref.reset(track=track)
+    env = JaxEnv(car, [track], s, 8)
+    assert len(ref.discs) > 0 and env.k_obs >= len(ref.discs)
+    step = jax.jit(env.step)
+
+    def synced() -> Cars:
+        c = as_cars(ref)
+        pad = env.k_obs - len(ref.discs)
+        discs = np.r_[ref.discs, np.tile([FAR, FAR, 0.0], (pad, 1))]
+        v = np.r_[ref.disc_velocity, np.zeros((pad, 2))]
+        return c._replace(
+            discs=jnp.asarray(np.broadcast_to(discs, (8, *discs.shape)), jnp.float32),
+            disc_v=jnp.asarray(np.broadcast_to(v, (8, *v.shape)), jnp.float32),
+        )
+
+    rng = np.random.default_rng(0)
+    beams = s.lidar.beams
+    crashed = 0
+    for k in range(150):
+        a = np.column_stack([rng.uniform(-1, 1, 8), rng.uniform(-0.3, 1, 8), np.zeros(8)])
+        cars, out = step(synced(), jnp.asarray(a, jnp.float32), jax.random.key(k))
+        r = ref.step(a)
+        assert np.asarray(out.end) == pytest.approx(r.end)
+        crashed += int((r.end == 1).sum())
+        live = ~(r.terminated | r.truncated)
+        # the people walk the same way in both (a car starting over gets new ones)
+        n = len(ref.discs)
+        for i in np.flatnonzero(live):
+            assert np.asarray(cars.discs[i, :n]) == pytest.approx(ref.discs, abs=1e-4)
+        obs = np.array(out.obs)
+        boundary = np.asarray(cars.segment) != ref.segment
+        obs[boundary, beams + 6] = r.obs[boundary, beams + 6]
+        assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
+    assert crashed > 0
+
+
+def test_gates_open_and_close_like_the_numpy_env() -> None:
+    from sdc.sim.gates import GateSettings
+
+    s = EnvSettings(
+        cars=8,
+        drift=True,
+        lidar=LidarSettings(noise=0.0),
+        gates=GateSettings(per_10m=0.6, period=(2.0, 4.0)),
+        memory=1,
+    )
+    track = TrackPool(2, seed=3).tracks[1]
+    car = Car.builtin("drifter")
+    ref = BatchedEnv(car, track, s, seed=1)
+    ref.reset(track=track)
+    env = JaxEnv(car, [track], s, 8)
+    assert len(ref.gates) > 0 and ref.obs_size == env.obs_size
+    step = jax.jit(env.step)
+    rng = np.random.default_rng(0)
+    beams = s.lidar.beams
+    crashed, shut, near = 0, 0, 0
+    for k in range(200):
+        a = np.column_stack([rng.uniform(-0.3, 0.3, 8), rng.uniform(0.2, 1, 8), np.zeros(8)])
+        cars, out = step(as_cars(ref), jnp.asarray(a, jnp.float32), jax.random.key(k))
+        r = ref.step(a)
+        assert np.asarray(out.end) == pytest.approx(r.end)
+        crashed += int((r.end == 1).sum())
+        live = ~(r.terminated | r.truncated)
+        obs = np.array(out.obs)
+        boundary = np.asarray(cars.segment) != ref.segment
+        obs[boundary, beams + 6] = r.obs[boundary, beams + 6]
+        # beams grazing a post may stop a sphere-tracing step apart: 1 cm in 10 m
+        assert obs[live, :beams] == pytest.approx(r.obs[live, :beams], abs=1e-2)
+        assert obs[live, beams:] == pytest.approx(r.obs[live, beams:], abs=2e-3)
+        sig = r.obs[:, beams + 8 : beams + 11]
+        near += int((sig[:, 0] < 1).sum())
+        shut += int((sig[:, 1] == 0).sum())
+    assert crashed > 0 and near > 0 and shut > 0

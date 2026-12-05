@@ -7,8 +7,9 @@ import jax.numpy as jnp
 
 from sdc.sim.lidar import HIT_TOLERANCE, MAX_STEPS, LidarSettings
 
+from .collision import world_at
 from .physics import Cars
-from .track import Tracks, sdf_at
+from .track import Tracks
 
 
 def scan(
@@ -25,11 +26,10 @@ def scan(
     ox, oy = c.x + cs * mx - sn * my, c.y + sn * mx + cs * my
     angle = c.yaw[:, None] + angles
     dx, dy = jnp.cos(angle), jnp.sin(angle)
-    t = c.track[:, None]
 
     def march(carry: tuple[int, jax.Array, jax.Array]) -> tuple[int, jax.Array, jax.Array]:
         i, dist, active = carry
-        d = sdf_at(tr, t, ox[:, None] + dx * dist, oy[:, None] + dy * dist)
+        d = world_at(tr, c, ox[:, None] + dx * dist, oy[:, None] + dy * dist)
         active = active & (d > HIT_TOLERANCE)
         dist = jnp.where(active, dist + d, dist)
         over = active & (dist >= ls.max_range)
