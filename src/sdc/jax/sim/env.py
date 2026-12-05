@@ -127,7 +127,7 @@ class JaxEnv:
         """`obstacles.lay_obstacles` per car on its own track, clear of where it is now:
         discs (cars, K, 3) and their velocities (cars, K, 2)."""
         o, tr, n, k = self.settings.obstacles, self.tracks, self.n, self.k_obs
-        k1, k2, k3, k4, k5 = jax.random.split(key, 5)
+        k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
         t = jnp.repeat(c.track[:, None], k, axis=1).reshape(-1)
         s = jax.random.uniform(k1, (n * k,)) * tr.length[t]
         x, y, yaw, i = pose_at(tr, t, s, jnp.ones(n * k))
@@ -138,6 +138,10 @@ class JaxEnv:
         r = jax.random.uniform(k3, (n, k), minval=o.radius[0], maxval=o.radius[1])
         used = jnp.arange(k)[None] < self.obs_count[c.track][:, None]
         used = used & (jnp.hypot(x - c.x[:, None], y - c.y[:, None]) >= o.clear)
+        if o.crowd_start < 1:  # the crowd curriculum: a random share, up to the ceiling
+            ka, kb = jax.random.split(k6)
+            share = jax.random.uniform(ka, (n,)) * c.crowd
+            used = used & (jax.random.uniform(kb, (n, k)) < share[:, None])
         discs = jnp.stack(
             [jnp.where(used, x, FAR), jnp.where(used, y, FAR), jnp.where(used, r, 0.0)], axis=-1
         )
@@ -434,7 +438,7 @@ class JaxEnv:
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
             history=jnp.zeros_like(c.history), seen=jnp.zeros_like(c.seen),
             discs=c.discs, disc_v=c.disc_v,
-            disc_pause=c.disc_pause,
+            disc_pause=c.disc_pause, crowd=c.crowd,
             gate_phase=c.gate_phase,
             # a key of its own, so the draws above stay what they were without disturbances
             **dict(
@@ -459,6 +463,7 @@ class JaxEnv:
             seen=jnp.zeros((n, s.seen_memory * s.memory_every, seen_size(s))),
             discs=jnp.zeros((n, self.k_obs, 3)), disc_v=jnp.zeros((n, self.k_obs, 2)),
             disc_pause=jnp.zeros((n, self.k_obs)),
+            crowd=jnp.full(n, s.obstacles.crowd_start),
             gate_phase=jnp.zeros((n, self.tracks.gate_s.shape[1])),
             **dict(zip(DISTURBANCE, self._undisturbed(), strict=True)),
         )  # fmt: skip

@@ -54,6 +54,7 @@ def as_cars(ref: BatchedEnv) -> Cars:
         hidden=jnp.asarray(ref.hidden),
         history=jnp.asarray(ref.history),
         seen=jnp.asarray(ref.seen),
+        crowd=jnp.ones(ref.n),
         discs=jnp.asarray(np.broadcast_to(ref.discs, (ref.n, *ref.discs.shape)), jnp.float32),
         disc_v=jnp.asarray(
             np.broadcast_to(ref.disc_velocity, (ref.n, *ref.disc_velocity.shape)), jnp.float32
@@ -638,3 +639,33 @@ def test_gates_open_and_close_like_the_numpy_env() -> None:
         near += int((sig[:, 0] < 1).sum())
         shut += int((sig[:, 1] == 0).sum())
     assert crashed > 0 and near > 0 and shut > 0
+
+
+def test_crowd_curriculum_sets_how_many_people() -> None:
+    """With the crowd curriculum a car gets a random share of the people up to its ceiling:
+    none at 0, on average about half of them at 1."""
+    from sdc.sim.obstacles import ObstacleSettings
+
+    track = TrackPool(2, seed=3).tracks[1]
+    car = Car.builtin("drifter")
+
+    def people(start: float) -> float:
+        s = EnvSettings(
+            cars=64, obstacles=ObstacleSettings(per_10m=3.0, crowd_start=start, clear=0.5)
+        )
+        env = JaxEnv(car, [track], s, 64)
+        cars, _ = env.reset(jax.random.key(0))
+        return float((np.asarray(cars.discs[..., 2]) > 0).sum(axis=1).mean() / env.k_obs)
+
+    full = people(1.0)
+    assert people(0.0) == 0.0
+    assert 0.3 * full < people(0.999) < 0.7 * full
+
+
+def test_modes_keep_a_large_crash_weight() -> None:
+    for name, w in rewards.MODES.items():
+        assert w.crash >= 10, name
+        w.check_discount(0.995)  # stopping is never cheaper than crashing
+    safe, normal, sport = (rewards.MODES[k] for k in ("safe", "normal", "sport"))
+    assert sport.speed > normal.speed > safe.speed
+    assert safe.danger > normal.danger > sport.danger

@@ -38,12 +38,21 @@ class ObstacleSettings(Settings):
     # car's perception stack reports tracked objects; LiDAR alone misses small ones between
     # its beams. 0: LiDAR only
     sense: int = 0
+    # training only (JAX): a curriculum of how many people. Each episode a car gets a random
+    # share of the full count, up to a ceiling that starts at `crowd_start` and rises by
+    # `crowd_step` at each log while the training crash rate is below `crowd_hold`. Easy
+    # episodes keep coming, so what the car learnt without people isn't lost. 1: off
+    crowd_start: float = 1.0
+    crowd_step: float = 0.1
+    crowd_hold: float = 0.5
 
     def validate(self) -> None:
         if self.per_10m < 0 or self.every_seconds <= 0 or self.clear < 0:
             raise SettingsError("obstacles: per_10m and clear >= 0, every_seconds > 0")
         if not 0 < self.radius[0] <= self.radius[1]:
             raise SettingsError("obstacles radius must be 0 < low <= high")
+        if not (0 <= self.crowd_start <= 1 and 0 < self.crowd_step <= 1 and self.crowd_hold > 0):
+            raise SettingsError("obstacles: crowd_start in [0, 1], crowd_step in (0, 1]")
         if self.wait_distance < 0 or self.curb_seconds < 0 or self.sense < 0:
             raise SettingsError("obstacles: wait_distance and curb_seconds can't be negative")
         if not 0 <= self.speed[0] <= self.speed[1] or self.turn_seconds <= 0:

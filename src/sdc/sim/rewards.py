@@ -74,6 +74,22 @@ class RewardWeights(Settings):
             )
 
 
+# Driving styles one generalist policy is asked for at drive time (its context is the weights).
+# Every mode keeps a large crash weight: hitting someone is never worth the time. They differ
+# in how much speed pays, how wide a berth people get (danger) and how smooth the ride is.
+MODES = {
+    "safe": RewardWeights(
+        progress=1.0, speed=0.2, time=0.1, crash=20.0, jerk=0.6, g_force=4.0, danger=2.0
+    ),
+    "normal": RewardWeights(  # the runs' own weights, plus a little danger
+        progress=1.0, speed=0.5, time=0.05, crash=10.0, jerk=0.3, g_force=2.0, danger=0.5
+    ),
+    "sport": RewardWeights(
+        progress=1.5, speed=1.0, time=0.075, crash=15.0, jerk=0.1, g_force=0.5, danger=0.1
+    ),
+}
+
+
 SIGNS = np.array([1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0])
 
 

@@ -48,6 +48,7 @@ class Cars(NamedTuple):
     discs: jax.Array  # (cars, K, 3) each car's obstacles: x, y, radius; unused: radius 0, far
     disc_v: jax.Array  # (cars, K, 2) their velocities
     disc_pause: jax.Array  # (cars, K) seconds each crossing walker still stays on the kerb
+    crowd: jax.Array  # (cars,) the ceiling on the share of people (ObstacleSettings.crowd_start)
     gate_phase: jax.Array  # (cars, G) where in its cycle each gate of the car's track started
 
 

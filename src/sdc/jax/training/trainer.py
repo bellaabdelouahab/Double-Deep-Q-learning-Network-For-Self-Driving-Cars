@@ -63,7 +63,7 @@ class Replay:
 
 # `Cars` fields newer than some checkpoints, oldest first: a checkpoint missing k fields
 # lacks the last k
-NEWER_CARS = ("history", "seen", "discs", "disc_v", "disc_pause", "gate_phase")
+NEWER_CARS = ("history", "seen", "discs", "disc_v", "disc_pause", "crowd", "gate_phase")
 
 
 def widened(saved: list[np.ndarray], like: Any) -> list[np.ndarray]:
@@ -374,6 +374,7 @@ class JaxTrainer:
                     },
                     "alpha": round(alpha, 4),
                     **self._explore_row(),
+                    **self._crowd(sums[2] / ended),
                 }
                 self._write("train.csv", row)
                 log.info(" ".join(f"{k}={v}" for k, v in row.items()))
@@ -389,6 +390,22 @@ class JaxTrainer:
                 while self.next_checkpoint <= self.transitions:
                     self.next_checkpoint += s.checkpoint_every
         self.checkpoint()
+
+    def _crowd(self, crash: float) -> dict[str, float]:
+        """The crowd curriculum (ObstacleSettings.crowd_start): raise the ceiling on the share
+        of people while the training crash rate stays below `crowd_hold`. Its log column."""
+        o = self.settings.env.obstacles
+        if o.per_10m <= 0 or o.crowd_start >= 1:
+            return {}
+        cars = self.carry["cars"]
+        level = float(cars.crowd[0])
+        if crash < o.crowd_hold and level < 1:
+            level = min(1.0, level + o.crowd_step)
+            self.carry = {
+                **self.carry,
+                "cars": cars._replace(crowd=jnp.full_like(cars.crowd, level)),
+            }
+        return {"crowd": round(level, 3)}
 
     def _reweight(self) -> None:
         """Draw the scenarios by learnability from now on."""
