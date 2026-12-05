@@ -50,6 +50,7 @@ def as_cars(ref: BatchedEnv) -> Cars:
         brake_kept=jnp.asarray(ref.brake_kept, jnp.float32),
         gain=jnp.asarray(ref.gain, jnp.float32),
         hidden=jnp.asarray(ref.hidden),
+        history=jnp.asarray(ref.history),
     )
 
 
@@ -458,3 +459,55 @@ def test_generalist_trains_on_scenarios_and_resumes(tmp_path) -> None:
     assert trainer.curriculum is not None and trainer.curriculum.name == "weights sampled"
     again = JaxTrainer(tmp_path / "run")
     assert again.transitions >= 3_000 and len(again.held_out) == 1
+
+
+def test_sees_grip_ahead_and_remembers_like_the_numpy_env() -> None:
+    s = EnvSettings(
+        cars=8,
+        drift=True,
+        lidar=LidarSettings(noise=0.0),
+        surface=SurfaceSettings(patches_per_10m=3.0, grip=(0.2, 0.5)),
+        surface_ahead=(0.0, 1.0, 2.0),
+        memory=3,
+        memory_every=2,
+    )
+    track = TrackPool(2, seed=3).tracks[1]
+    car = Car.builtin("drifter")
+    ref = BatchedEnv(car, track, s, seed=1)
+    ref.reset(track=track)
+    beams = s.lidar.beams
+    assert ref.obs_size == beams + 8 + 3 + 6 * 3
+    env = JaxEnv(car, [track], s, 8)
+    step = jax.jit(env.step)
+    rng = np.random.default_rng(0)
+    ended, slippery, felt = 0, 0, 0
+    for k in range(150):
+        a = np.column_stack(
+            [rng.uniform(-1, 1, 8), rng.uniform(-0.3, 1, 8), (rng.random(8) < 0.1) * 1.0]
+        )
+        cars, out = step(as_cars(ref), jnp.asarray(a, jnp.float32), jax.random.key(k))
+        r = ref.step(a)
+        live = ~(r.terminated | r.truncated)
+        ended += int((~live).sum())
+        obs = np.array(out.obs)
+        boundary = np.asarray(cars.segment) != ref.segment
+        obs[boundary, beams + 6] = r.obs[boundary, beams + 6]  # the heading error
+        assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
+        # restarted cars too: their memory starts empty in both
+        assert np.asarray(cars.history) == pytest.approx(ref.history, abs=2e-3)
+        slippery += int((r.obs[:, beams + 8 : beams + 11] > 0.05).any(axis=1).sum())
+        felt += int((np.abs(r.obs[:, beams + 11 :]) > 0).any(axis=1).sum())
+    assert ended > 0 and slippery > 0 and felt > 0
+
+
+def test_memory_is_past_observations() -> None:
+    s = EnvSettings(cars=2, lidar=LidarSettings(noise=0.0), memory=2, memory_every=2)
+    track = TrackPool(1, seed=3).tracks[0]
+    env = BatchedEnv(Car.builtin("red"), track, s, seed=1)
+    seen = [env.reset(track=track)]
+    for _ in range(5):
+        seen.append(env.step(np.tile([0.0, 0.5, 0.0], (2, 1))).obs)
+    b = s.lidar.beams
+    now = seen[-1]
+    assert now[:, b + 8 : b + 14] == pytest.approx(seen[-3][:, b : b + 6])  # 2 steps ago
+    assert now[:, b + 14 : b + 20] == pytest.approx(seen[-5][:, b : b + 6])  # 4 steps ago

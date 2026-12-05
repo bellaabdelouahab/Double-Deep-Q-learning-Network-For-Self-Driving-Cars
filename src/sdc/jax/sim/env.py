@@ -26,6 +26,7 @@ from sdc.sim.env import (
     SENSITIVITY,
     BatchedEnv,
     End,
+    FELT,
     EnvSettings,
     motion_inputs,
 )
@@ -104,6 +105,21 @@ class JaxEnv:
     def lidar(self, c: Cars, key: jax.Array | None = None) -> jax.Array:
         return lidar.scan(self.tracks, self.settings.lidar, self.mount, self.angles, c, key)
 
+    def grip_at(self, c: Cars, x: jax.Array, y: jax.Array) -> jax.Array:
+        """`surface.grip_at` on each car's own track: the grip factor at (x, y)."""
+        found = self.tracks.patches[c.track]  # (cars, K, 4)
+        dist = jnp.hypot(x[:, None] - found[..., 0], y[:, None] - found[..., 1])
+        inside = jnp.clip(1 - dist / found[..., 2], 0.0, 1.0)
+        return jnp.min(1 - inside * (1 - found[..., 3]), axis=1)
+
+    def remember(self, c: Cars, obs: jax.Array) -> Cars:
+        """`obs` becomes the newest memory (`EnvSettings.memory`)."""
+        if not self.settings.memory:
+            return c
+        b = self.settings.lidar.beams
+        felt = obs[:, None, b : b + FELT]
+        return c._replace(history=jnp.concatenate([felt, c.history[:, :-1]], axis=1))
+
     def observe(self, c: Cars, key: jax.Array) -> jax.Array:
         """`BatchedEnv._observe` for the "sim" observation."""
         s, p, tr = self.settings, self.params, self.tracks
@@ -115,17 +131,20 @@ class JaxEnv:
         heading = tr.heading[c.track, c.segment] + jnp.where(c.direction < 0, math.pi, 0.0)
         error = wrap(c.yaw - heading)
         half_width = tr.width[c.track, c.segment] / 2
-        obs = jnp.concatenate(
-            [
-                c.scan / s.lidar.max_range,
-                motion,
-                (c.steer / p.max_steer)[:, None],
-                c.controls[:, 1:3],
-                (error / math.pi)[:, None],
-                (c.lateral * c.direction / half_width)[:, None],
-            ],
-            axis=1,
-        )
+        parts = [
+            c.scan / s.lidar.max_range,
+            motion,
+            (c.steer / p.max_steer)[:, None],
+            c.controls[:, 1:3],
+            (error / math.pi)[:, None],
+            (c.lateral * c.direction / half_width)[:, None],
+        ]
+        for d in s.surface_ahead:  # how much grip is missing there: 0 normal road
+            x, y = c.x + jnp.cos(c.yaw) * d, c.y + jnp.sin(c.yaw) * d
+            parts.append((1 - self.grip_at(c, x, y))[:, None])
+        if s.memory:
+            parts.append(c.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
+        obs = jnp.concatenate(parts, axis=1)
         obs = jnp.clip(obs, -OBS_LIMIT, OBS_LIMIT).astype(jnp.float32)
         if self.disturbed:  # sensor dropout
             dark = c.hidden & (c.steps >= c.disturb_at[:, HIDDEN])[:, None]
@@ -237,6 +256,7 @@ class JaxEnv:
             track=track, segment=seg, s=arc, lateral=lat, direction=direction,
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros_like(c.scan), controls=jnp.zeros_like(c.controls),
+            history=jnp.zeros_like(c.history),
             # a key of its own, so the draws above stay what they were without disturbances
             **dict(
                 zip(DISTURBANCE, self.disturbances(jax.random.fold_in(key, 1), track), strict=True)
@@ -254,12 +274,14 @@ class JaxEnv:
             segment=jnp.zeros(n, jnp.int32), s=zero, lateral=zero, direction=jnp.ones(n),
             travelled=zero, best=zero, stall_time=zero, steps=jnp.zeros(n, jnp.int32),
             scan=jnp.zeros((n, beams)), controls=jnp.zeros((n, 3)),
+            history=jnp.zeros((n, self.settings.memory * self.settings.memory_every, FELT)),
             **dict(zip(DISTURBANCE, self._undisturbed(), strict=True)),
         )  # fmt: skip
         k1, k2, k3 = jax.random.split(key, 3)
         c = self._place(blank, jnp.ones(n, bool), k1)
         c = c._replace(scan=self.lidar(c, k3))
-        return c, self.observe(c, k2)
+        obs = self.observe(c, k2)
+        return self.remember(c, obs), obs
 
     def step(
         self,
@@ -276,10 +298,7 @@ class JaxEnv:
         u = jnp.clip(actions, -1.0, 1.0)
         u = u.at[:, 2].set(jnp.maximum(u[:, 2], 0.0))
         if s.drift:
-            found = tr.patches[c.track]  # (cars, K, 4)
-            dist = jnp.hypot(c.x[:, None] - found[..., 0], c.y[:, None] - found[..., 1])
-            inside = jnp.clip(1 - dist / found[..., 2], 0.0, 1.0)
-            mu = self.drift[5] * jnp.min(1 - inside * (1 - found[..., 3]), axis=1)
+            mu = self.drift[5] * self.grip_at(c, c.x, c.y)
         # what reaches the wheels; the policy (and the jerk term) see what it chose
         w = self._disturb(c, u) if self.disturbed else u
 
@@ -351,6 +370,7 @@ class JaxEnv:
         due = (c.steps % self.scan_every == 0) | done
         c = c._replace(scan=jnp.where(due[:, None], self.lidar(c, k1), c.scan))
         obs = self.observe(c, k4)
+        c = self.remember(c, obs)
         return c, Step(
             obs, terms, terminated, truncated, final_obs, end, episode_progress, episode_laps
         )

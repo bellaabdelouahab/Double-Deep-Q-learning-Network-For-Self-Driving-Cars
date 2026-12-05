@@ -59,6 +59,14 @@ def onset_steps(s: EnvSettings, d: DisturbanceSettings | None = None) -> tuple[i
     return max(1, round(lo * s.max_steps)), max(1, round(hi * s.max_steps))
 
 
+FELT = 6  # the readings memory keeps: speed, sideways speed, yaw rate, steer, throttle, handbrake
+
+
+def extra_inputs(s: EnvSettings) -> int:
+    """How many inputs follow the 'sim' observation's own: grip ahead, then memory."""
+    return len(s.surface_ahead) + FELT * s.memory
+
+
 def motion_inputs(s: EnvSettings) -> int:
     """How many motion readings follow the LiDAR in the observation."""
     return 3 if s.observation == "sim" else 4
@@ -202,6 +210,14 @@ class EnvSettings(Settings):
     random_start: bool = True
     both_directions: bool = True
     collision_spacing: float = 0.02
+    # metres ahead along the car's heading where the policy reads the road's grip, as a
+    # camera sees ice, wet or gravel coming; () reads none. 0 is under the car
+    surface_ahead: tuple[float, ...] = ()
+    # past readings of speed, sideways speed, yaw rate, steering, throttle and handbrake in
+    # the observation, `memory_every` agent steps apart, newest first: what the car felt
+    # a moment ago, so it can tell it is sliding more than it steers
+    memory: int = 0
+    memory_every: int = 2
     lidar: LidarSettings = field(default_factory=LidarSettings)
     rewards: RewardWeights = field(default_factory=RewardWeights)
     drift_reward: DriftSettings = field(default_factory=DriftSettings)
@@ -219,6 +235,10 @@ class EnvSettings(Settings):
             raise SettingsError("episode_seconds and stall_seconds must be positive")
         if self.action_delay < 0 or self.observation_delay < 0 or self.motion_noise < 0:
             raise SettingsError("delays and motion_noise can't be negative")
+        if self.memory < 0 or self.memory_every < 1:
+            raise SettingsError("memory can't be negative and memory_every must be at least 1")
+        if (self.memory or self.surface_ahead) and self.observation != "sim":
+            raise SettingsError("surface_ahead and memory are for the 'sim' observation")
 
     @property
     def substeps(self) -> int:
@@ -275,7 +295,7 @@ class BatchedEnv:
         beta = math.atan(p.lr / p.wheelbase * math.tan(p.max_steer))
         self.max_yaw_rate = p.max_speed * math.sin(beta) / p.lr
         self._car_part = self._make_car_context()
-        self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 7)
+        self.obs_size = s.lidar.beams + (8 if s.observation == "sim" else 7) + extra_inputs(s)
         self.track: Track = tracks if isinstance(tracks, Track) else tracks.tracks[0]
         self.patches = patches(self.track, s.surface)
         self._overridden: tuple[object, object, DisturbanceSettings] | None = None
@@ -476,6 +496,8 @@ class BatchedEnv:
         self.steps = np.zeros(n, dtype=np.int64)
         self.scan = np.zeros((n, s.lidar.beams))
         self.last_controls = np.zeros((n, 3))
+        # the felt readings of past observations, newest first (`memory`)
+        self.history = np.zeros((n, s.memory * s.memory_every, FELT), dtype=np.float32)
         self.accel: Array = np.zeros((n, 2))  # forward and sideways, m/s², car frame
         self._last_v: Array = np.zeros((n, 2))
         self.car_weights: Array = np.tile(self.weights, (n, 1))
@@ -524,6 +546,7 @@ class BatchedEnv:
         self.travelled[mask] = self.best[mask] = self.stall_time[mask] = 0.0
         self.steps[mask] = 0
         self.last_controls[mask] = 0.0
+        self.history[mask] = 0.0
         self.accel[mask] = 0.0
         # a scenario may start a car moving: that isn't an acceleration the IMU feels
         self._last_v[mask] = np.column_stack([self.state.vx[mask], self.state.vy[mask]])
@@ -633,10 +656,21 @@ class BatchedEnv:
                 (error / math.pi)[:, None],
                 (self.lateral * self.direction / half_width)[:, None],
             ]
+        for d in s.surface_ahead:  # how much grip is missing there: 0 normal road
+            x, y = st.x + np.cos(st.yaw) * d, st.y + np.sin(st.yaw) * d
+            parts.append((1 - grip_at(self.patches, x, y))[:, None])
+        if s.memory:
+            parts.append(self.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = np.clip(np.hstack(parts), -OBS_LIMIT, OBS_LIMIT).astype(np.float32)
         if self.disturbances.active:  # sensor dropout
             dark = self.hidden & (self.steps >= self.disturb_at[:, HIDDEN])[:, None]
             obs[dark] = 0.0
+        if s.memory:  # this observation becomes the newest memory (of the restarted cars only)
+            keep = np.ones(self.n, bool) if rows is None else rows
+            felt = obs[:, s.lidar.beams : s.lidar.beams + FELT]
+            self.history[keep] = np.concatenate(
+                [felt[keep, None], self.history[keep, :-1]], axis=1
+            )
         if rows is None:
             self._obs.append(obs)
         return obs
