@@ -22,7 +22,15 @@ from sdc.sim.car import Car
 from sdc.sim.collision import clearance, outline_samples
 from sdc.sim.gates import GateSettings
 from sdc.sim.lidar import Lidar, LidarSettings
-from sdc.sim.obstacles import ObstacleSettings, across, headings, lay_obstacles, walk
+from sdc.sim.obstacles import (
+    PERSON,
+    ObstacleSettings,
+    across,
+    headings,
+    lay_obstacles,
+    sensed,
+    walk,
+)
 from sdc.sim.physics import (
     STOP_SPEED,
     CarState,
@@ -64,10 +72,11 @@ FELT = 6  # the readings memory keeps: speed, sideways speed, yaw rate, steer, t
 
 
 def extra_inputs(s: EnvSettings) -> int:
-    """How many inputs follow the 'sim' observation's own: grip ahead, the next gate, then
-    memory."""
+    """How many inputs follow the 'sim' observation's own: grip ahead, the next gate, the
+    nearest people, then memory."""
     gate = gates.SIGNAL if s.gates.per_10m > 0 and s.gates.signal else 0
-    return len(s.surface_ahead) + gate + FELT * s.memory
+    people = PERSON * s.obstacles.sense if s.obstacles.per_10m > 0 else 0
+    return len(s.surface_ahead) + gate + people + FELT * s.memory
 
 
 def motion_inputs(s: EnvSettings) -> int:
@@ -710,6 +719,10 @@ class BatchedEnv:
                     self.direction,
                     self.track.length,
                 )
+            )
+        if s.obstacles.per_10m > 0 and s.obstacles.sense:
+            parts.append(
+                sensed(self.discs, self.disc_velocity, st.x, st.y, st.yaw, s.obstacles.sense)
             )
         if s.memory:
             parts.append(self.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))

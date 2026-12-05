@@ -529,7 +529,7 @@ def test_memory_is_past_observations() -> None:
 def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, curb: float) -> None:
     """With `wait_distance` people wait for the car; the NumPy env's for any of its cars, the
     JAX env's for their own, so that is checked with one car. With `curb_seconds` they rest
-    on the kerb between crossings."""
+    on the kerb between crossings, and (that case) the car is told where the nearest are."""
     from sdc.jax.sim.env import FAR
     from sdc.sim.obstacles import ObstacleSettings
 
@@ -545,6 +545,7 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
             clear=1.0,
             wait_distance=wait,
             curb_seconds=curb,
+            sense=3 if curb else 0,
         ),
     )
     track = TrackPool(2, seed=3).tracks[1]
@@ -569,7 +570,7 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
 
     rng = np.random.default_rng(0)
     beams = s.lidar.beams
-    crashed = 0
+    crashed = seen = 0
     for k in range(150):
         a = np.column_stack([rng.uniform(-1, 1, n), rng.uniform(-0.3, 1, n), np.zeros(n)])
         cars, out = step(synced(), jnp.asarray(a, jnp.float32), jax.random.key(k))
@@ -585,7 +586,10 @@ def test_sees_and_hits_walking_people_like_the_numpy_env(n: int, wait: float, cu
         boundary = np.asarray(cars.segment) != ref.segment
         obs[boundary, beams + 6] = r.obs[boundary, beams + 6]
         assert obs[live] == pytest.approx(r.obs[live], abs=2e-3)
+        if curb:  # someone in range, now and then
+            seen += int((r.obs[:, -1] < 1).sum())
     assert crashed > 0 or wait > 0
+    assert seen > 0 or not curb
 
 
 def test_gates_open_and_close_like_the_numpy_env() -> None:

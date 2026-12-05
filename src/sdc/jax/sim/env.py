@@ -32,6 +32,7 @@ from sdc.sim.env import (
 )
 from sdc.sim.gates import FAR, SIGNAL_RANGE, START_CLEAR
 from sdc.sim.lidar import beam_angles
+from sdc.sim.obstacles import SENSE_RANGE, WALK_SCALE
 from sdc.sim.physics import GRAVITY, STOP_SPEED, drift_params, grip_params
 from sdc.sim.track import Track
 
@@ -215,6 +216,39 @@ class JaxEnv:
             axis=1,
         )
 
+    def sensed(self, c: Cars) -> jax.Array:
+        """`obstacles.sensed`: (cars, sense * PERSON) the nearest people, in the car's frame."""
+        count, n = self.settings.obstacles.sense, self.n
+        if not self.k_obs:
+            return jnp.tile(jnp.asarray([1.0, 0.0, 0.0, 0.0, 1.0]), (n, count))
+        ex = c.discs[..., 0] - c.x[:, None]
+        ey = c.discs[..., 1] - c.y[:, None]
+        gap = jnp.where(c.discs[..., 2] > 0, jnp.hypot(ex, ey) - c.discs[..., 2], FAR)
+        cs, sn = jnp.cos(c.yaw)[:, None], jnp.sin(c.yaw)[:, None]
+        fwd, left = cs * ex + sn * ey, -sn * ex + cs * ey
+        vf = cs * c.disc_v[..., 0] + sn * c.disc_v[..., 1]
+        vl = -sn * c.disc_v[..., 0] + cs * c.disc_v[..., 1]
+        m = min(count, self.k_obs)
+        order = jnp.argsort(gap, axis=1, stable=True)[:, :m]
+        pick = lambda a: jnp.take_along_axis(a, order, axis=1)  # noqa: E731
+        g = pick(gap)
+        seen = g < SENSE_RANGE
+        vals = jnp.stack(
+            [
+                jnp.where(seen, pick(fwd) / SENSE_RANGE, 1.0),
+                jnp.where(seen, pick(left) / SENSE_RANGE, 0.0),
+                jnp.where(seen, pick(vf) / WALK_SCALE, 0.0),
+                jnp.where(seen, pick(vl) / WALK_SCALE, 0.0),
+                jnp.where(seen, jnp.maximum(g, 0.0) / SENSE_RANGE, 1.0),
+            ],
+            axis=2,
+        ).reshape(n, -1)
+        if m < count:
+            vals = jnp.concatenate(
+                [vals, jnp.tile(jnp.asarray([1.0, 0.0, 0.0, 0.0, 1.0]), (n, count - m))], axis=1
+            )
+        return vals
+
     def gate_phases(self, c: Cars, key: jax.Array) -> jax.Array:
         """Random starting points of the gates' cycles; a gate where a car starts is just
         opening."""
@@ -255,6 +289,8 @@ class JaxEnv:
             parts.append((1 - self.grip_at(c, x, y))[:, None])
         if s.gates.per_10m > 0 and s.gates.signal:
             parts.append(self.gate_signal(c))
+        if s.obstacles.per_10m > 0 and s.obstacles.sense:
+            parts.append(self.sensed(c))
         if s.memory:
             parts.append(c.history[:, s.memory_every - 1 :: s.memory_every].reshape(self.n, -1))
         obs = jnp.concatenate(parts, axis=1)

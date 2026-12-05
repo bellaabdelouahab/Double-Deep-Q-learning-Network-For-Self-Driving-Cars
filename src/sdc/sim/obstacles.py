@@ -34,16 +34,58 @@ class ObstacleSettings(Settings):
     # a crossing walker who reaches the far side stays on the kerb this long before crossing
     # back, so the road is clear between crossings; 0: they pace back and forth non-stop
     curb_seconds: float = 0.0
+    # the car is told where the nearest this many people are and how they walk, as a real
+    # car's perception stack reports tracked objects; LiDAR alone misses small ones between
+    # its beams. 0: LiDAR only
+    sense: int = 0
 
     def validate(self) -> None:
         if self.per_10m < 0 or self.every_seconds <= 0 or self.clear < 0:
             raise SettingsError("obstacles: per_10m and clear >= 0, every_seconds > 0")
         if not 0 < self.radius[0] <= self.radius[1]:
             raise SettingsError("obstacles radius must be 0 < low <= high")
-        if self.wait_distance < 0 or self.curb_seconds < 0:
+        if self.wait_distance < 0 or self.curb_seconds < 0 or self.sense < 0:
             raise SettingsError("obstacles: wait_distance and curb_seconds can't be negative")
         if not 0 <= self.speed[0] <= self.speed[1] or self.turn_seconds <= 0:
             raise SettingsError("obstacles: speed 0 <= low <= high, turn_seconds > 0")
+
+
+PERSON = 5  # inputs per sensed person: ahead, left (car frame), their velocity, the gap
+SENSE_RANGE = 5.0  # metres; people further than this aren't reported
+WALK_SCALE = 2.0  # m/s that reads as 1
+
+
+def sensed(discs: Array, velocity: Array, x: Array, y: Array, yaw: Array, count: int) -> Array:
+    """(cars, count * PERSON): the `count` people nearest each car within SENSE_RANGE,
+    nearest first, in the car's frame: ahead and left / SENSE_RANGE, their walking velocity
+    / WALK_SCALE, and the gap to them / SENSE_RANGE. Empty slots read (1, 0, 0, 0, 1)."""
+    n = len(x)
+    out = np.tile([1.0, 0.0, 0.0, 0.0, 1.0], (n, count))
+    if len(discs) == 0 or count == 0:
+        return out
+    ex = discs[None, :, 0] - x[:, None]
+    ey = discs[None, :, 1] - y[:, None]
+    gap = np.hypot(ex, ey) - discs[None, :, 2]  # (n, k)
+    c, s = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+    fwd, left = c * ex + s * ey, -s * ex + c * ey
+    vf = c * velocity[None, :, 0] + s * velocity[None, :, 1]
+    vl = -s * velocity[None, :, 0] + c * velocity[None, :, 1]
+    order = np.argsort(gap, axis=1, kind="stable")[:, :count]
+    rows = np.arange(n)[:, None]
+    g = gap[rows, order]
+    seen = g < SENSE_RANGE
+    vals = np.stack(
+        [
+            np.where(seen, fwd[rows, order] / SENSE_RANGE, 1.0),
+            np.where(seen, left[rows, order] / SENSE_RANGE, 0.0),
+            np.where(seen, vf[rows, order] / WALK_SCALE, 0.0),
+            np.where(seen, vl[rows, order] / WALK_SCALE, 0.0),
+            np.where(seen, np.maximum(g, 0.0) / SENSE_RANGE, 1.0),
+        ],
+        axis=2,
+    )  # (n, m, PERSON)
+    out[:, : vals.shape[1] * PERSON] = vals.reshape(n, -1)
+    return out
 
 
 def lay_obstacles(
