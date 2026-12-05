@@ -167,7 +167,7 @@
     "success_laps": 0.5,
     "success_rate": 0.2,
     "floor": 0.02,
-    "learnability": false,
+    "learnability": true,
     "reweight_every": 2000,
     "archive_share": 0.0,
     "archive_size": 4096,
